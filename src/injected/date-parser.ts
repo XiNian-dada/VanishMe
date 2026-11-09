@@ -11,13 +11,13 @@ const isWhiteSpace = (c: number) => c === 0x09 || c === 0x0b || c === 0x0c || c 
 const ISO_FORMAT = /^(?!-000000)(?:[+-]\d{6}|\d{4})(?:-(?:0[1-9]|1[0-2])(?:-(?:0[1-9]|[12]\d|3[01]))?)?(T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 interface DateToken {
-  kind: 'number' | 'symbol' | 'word' | 'space' | 'other' | 'end';
-  // number：数值（最多 9 位有效数字）；symbol：符号；word：month / ampm / zone / t，其余为空串
+  kind: 'number' | 'symbol' | 'word' | 'other' | 'end';
+  // number：数值（最多 9 位有效数字）；symbol：符号；word：month / zone / t，其余为空串
   value: any;
   length: number;
 }
 
-// 词法：数字、符号 : - + . )、单词（码元 ≥ 'A' 且不是空白）、空白、括号注释，NUL 视为结尾。
+// 词法：数字、符号 : - + . )、单词（码元 ≥ 'A' 且不是空白）、括号注释及其他字符，NUL 视为结尾。
 // 同时返回供末尾追加时区后重新解析的正文：截到 NUL 为止，注释换成同为未知记号的逗号
 function tokenizeDateString(text: string): { tokens: DateToken[]; body: string } {
   const tokens: DateToken[] = [];
@@ -49,7 +49,6 @@ function tokenizeDateString(text: string): { tokens: DateToken[]; body: string }
       const length = i - start;
       const keyword = MONTH_PREFIXES.includes(prefix) ? 'month'
         : length > 3 ? ''
-        : prefix === 'am' || prefix === 'pm' ? 'ampm'
         : ZONE_KEYWORDS.includes(prefix) ? 'zone'
         : prefix === 't' ? 't' : '';
       tokens.push({ kind: 'word', value: keyword, length });
@@ -65,8 +64,7 @@ function tokenizeDateString(text: string): { tokens: DateToken[]; body: string }
       copied = i;
     } else {
       i++;
-      const space = isWhiteSpace(c) || c === 0x0a || c === 0x0d;
-      tokens.push({ kind: space ? 'space' : 'other', value: '', length: 1 });
+      tokens.push({ kind: 'other', value: '', length: 1 });
     }
   }
   tokens.push({ kind: 'end', value: '', length: 0 });
