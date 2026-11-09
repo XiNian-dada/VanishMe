@@ -1,5 +1,6 @@
 import type { TimezoneConfig } from '../shared/types';
-import { getOriginals, makeNativeFunction } from './utils';
+import { localDateBody } from './date-parser';
+import { getOriginals, makeNativeFunction, markAsSpoofed } from './utils';
 
 const MS_PER_MINUTE = 60000;
 const MS_PER_DAY = 86400000;
@@ -79,10 +80,29 @@ function createZoneOffset(
     }
     return offset;
   };
+  // 有切换的日子二分查找切换时刻（新偏移生效的第一毫秒）并缓存
+  const transitions = new Map<number, number>();
+  const transitionOn = (day: number): number => {
+    let at = transitions.get(day);
+    if (at === undefined) {
+      const before = offsetAtDayStart(day);
+      let low = day * MS_PER_DAY;
+      at = low + MS_PER_DAY;
+      while (at - low > 1) {
+        const middle = Math.floor((low + at) / 2);
+        if (compute(middle) === before) low = middle;
+        else at = middle;
+      }
+      if (transitions.size >= 4096) transitions.clear();
+      transitions.set(day, at);
+    }
+    return at;
+  };
   return (time: number): number => {
     const day = Math.floor(time / MS_PER_DAY);
     const offset = offsetAtDayStart(day);
-    return offset === offsetAtDayStart(day + 1) ? offset : compute(time);
+    const next = offsetAtDayStart(day + 1);
+    return offset === next || time < transitionOn(day) ? offset : next;
   };
 }
 
@@ -101,8 +121,9 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
     getTime, setTime, getUTCFullYear, getUTCMonth, getUTCDate, getUTCDay,
     getUTCHours, getUTCMinutes, getUTCSeconds, getUTCMilliseconds
   } = targetDateProto;
+  const { UTC: dateUTC, now: dateNow, parse: nativeParse } = NativeDate;
   const OriginalDateTimeFormat = targetWindow.Intl?.DateTimeFormat;
-  const offsetAt = createZoneOffset(OriginalDateTimeFormat, NativeDate.UTC, targetTimezone, config.offsetMinutes);
+  const offsetAt = createZoneOffset(OriginalDateTimeFormat, dateUTC, targetTimezone, config.offsetMinutes);
   const timeZoneNameParts = createPartsFormatter(OriginalDateTimeFormat, { timeZone: targetTimezone, timeZoneName: 'long' });
 
   // 只替换环境中已有的方法，不凭空增加属性；this 不是 Date 时交给原生方法，抛出完全相同的错误
@@ -125,6 +146,9 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
 
   // 目标时区的本地时间可能略超出 TimeClip 范围：平移 400 年（月、日、星期不变）后再交给原生 UTC 方法
   const localCycles = (local: number) => local > MAX_TIME ? -1 : local < -MAX_TIME ? 1 : 0;
+
+  // 同 ECMAScript TimeClip
+  const timeClip = (time: number) => Math.abs(time) <= MAX_TIME ? time + 0 : NaN;
 
   // 把本地时间写入 scratch 供 getUTC* 读取，返回年份修正值
   const scratch = new NativeDate(0);
@@ -208,8 +232,8 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
   }
 
   // 3. Spoof Date.prototype.toString / toDateString / toTimeString
-  hook('toString', (_, time) => isNaN(time) ? 'Invalid Date' : `${datePart(loadLocal(time))} ${timePart(time)}`,
-    originals.dateToString || targetDateProto.toString);
+  const dateToString = (time: number) => isNaN(time) ? 'Invalid Date' : `${datePart(loadLocal(time))} ${timePart(time)}`;
+  hook('toString', (_, time) => dateToString(time), originals.dateToString || targetDateProto.toString);
   hook('toDateString', (_, time) => isNaN(time) ? 'Invalid Date' : datePart(loadLocal(time)));
   hook('toTimeString', (_, time) => {
     if (isNaN(time)) return 'Invalid Date';
@@ -295,4 +319,89 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
     const base = new NativeDate(local + localCycles(local) * CYCLE_MS);
     return setTime.call(date, toUtc(setUTCFullYear.call(base, integer >= 0 && integer <= 99 ? 1900 + integer : integer)));
   });
+
+  // new Date(y, m, ...)：参数按原生顺序各转换一次后按本地时间合成；
+  // 本地时间略超出 TimeClip 范围时（换算成 UTC 后可能仍有效）平移 400 年再算
+  const localFromFields = (args: any[]): number => {
+    const fields = args.slice(0, 7).map(arg => +arg);
+    const local = dateUTC(...fields);
+    const cycles = fields[0] > 200000 ? -1 : fields[0] < -200000 ? 1 : 0;
+    if (!isNaN(local) || !cycles) return local;
+    fields[0] += cycles * 400;
+    return dateUTC(...fields) - cycles * CYCLE_MS;
+  };
+
+  // Date.parse：自带时区的字符串保持原生结果。其余是本地时间，原生解析器按真实时区理解，
+  // 改为追加时区取出墙上时间，再按目标时区换算，结果与真实时区无关
+  const parseDateString = (value: any): number => {
+    const text = `${value}`;
+    const time = nativeParse(text);
+    const body = localDateBody(text);
+    if (body === null) return time;
+    // 旧式格式追加 " GMT±hhmm"，ISO 日期时间追加 "±hh:mm"；
+    // 接近可表示范围两端时，墙上时间按 UTC 解析会越界，借 ±14 小时的偏移取回
+    for (const hours of [0, 14, -14]) {
+      const zone = `${hours < 0 ? '-' : '+'}${pad(Math.abs(hours))}`;
+      for (const suffix of [` GMT${zone}00`, `${zone}:00`]) {
+        const wall = nativeParse(body + suffix) + hours * 60 * MS_PER_MINUTE;
+        if (isNaN(wall)) continue;
+        // 后缀里的数字可能让非法字符串变得可解析：原生无效时，只有接近范围两端
+        // （是否越界取决于时区）的本地时间才继续换算
+        if (isNaN(time) && Math.abs(wall) < MAX_TIME - MS_PER_DAY) return NaN;
+        return timeClip(toUtc(wall));
+      }
+    }
+    // 取不出墙上时间时不退回原生结果，它按真实时区解析
+    return NaN;
+  };
+
+  const isPrimitive = (value: any) => value === null || (typeof value !== 'object' && typeof value !== 'function');
+  const isDate = (value: any) => {
+    try {
+      getTime.call(value);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // new Date(value) 对对象做 ToPrimitive：先 @@toPrimitive，否则依次 valueOf、toString。
+  // 不可调用的 @@toPrimitive 原样交给原生构造器，由它抛出同样的错误
+  const toPrimitive = (value: any): any => {
+    const exotic = value[Symbol.toPrimitive];
+    if (exotic !== undefined && exotic !== null) {
+      if (typeof exotic !== 'function') return value;
+      const result = exotic.call(value, 'default');
+      if (isPrimitive(result)) return result;
+    } else {
+      for (const key of ['valueOf', 'toString']) {
+        const method = value[key];
+        if (typeof method !== 'function') continue;
+        const result = method.call(value);
+        if (isPrimitive(result)) return result;
+      }
+    }
+    throw new (targetWindow.TypeError || TypeError)('Cannot convert object to primitive value');
+  };
+
+  // 7. Spoof the Date constructor and Date.parse
+  // 直接代理原生 Date，只拦截调用与构造：静态属性、属性描述符与原型链都保持原生
+  const SpoofedDate = new Proxy(NativeDate, {
+    // 作为函数调用时忽略参数，返回当前时间的字符串
+    apply: () => dateToString(dateNow()),
+    construct(target, args, newTarget) {
+      if (args.length >= 2) return Reflect.construct(target, [toUtc(localFromFields(args))], newTarget);
+      if (args.length === 0) return Reflect.construct(target, args, newTarget);
+      let value = args[0];
+      if (!isPrimitive(value) && !isDate(value)) value = toPrimitive(value);
+      return Reflect.construct(target, [typeof value === 'string' ? parseDateString(value) : value], newTarget);
+    }
+  });
+  markAsSpoofed(SpoofedDate);
+  targetDateProto.constructor = SpoofedDate;
+  if (typeof nativeParse === 'function') {
+    NativeDate.parse = makeNativeFunction(function parse(string: any) {
+      return parseDateString(string);
+    }, nativeParse, 'parse');
+  }
+  targetWindow.Date = SpoofedDate;
 }
