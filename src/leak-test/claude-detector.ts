@@ -326,90 +326,56 @@ export function evaluateChineseRisk(
     });
   }
 
-  // 6. Intl Locale & 格式化测试 (全套 7 种 Intl API + 本地化日期深度扫描)
-  let intlLocale = '';
-  let dateFormatHasChinese = false;
-  let relativeTimeHasChinese = false;
-  let listFormatHasChinese = false;
-  let dateLocaleStringHasChinese = false;
-  let collatorLocale = '';
-  let numberFormatLocale = '';
-
-  try {
-    const dtf = new targetWin.Intl.DateTimeFormat();
-    intlLocale = dtf.resolvedOptions().locale || '';
-    const formatted = dtf.format(new Date());
-    dateFormatHasChinese = /[\u4e00-\u9fa5]/.test(formatted);
-  } catch {}
-
-  try {
-    if (targetWin.Intl?.RelativeTimeFormat) {
-      const rtf = new targetWin.Intl.RelativeTimeFormat();
-      const relStr = rtf.format(-1, 'day');
-      relativeTimeHasChinese = /[\u4e00-\u9fa5]/.test(relStr);
-    }
-  } catch {}
-
-  try {
-    if (targetWin.Intl?.ListFormat) {
-      const lf = new targetWin.Intl.ListFormat();
-      const listStr = lf.format(['Apple', 'Banana']);
-      listFormatHasChinese = /[\u4e00-\u9fa5、]/.test(listStr);
-    }
-  } catch {}
-
-  try {
-    if (targetWin.Intl?.Collator) {
-      const col = new targetWin.Intl.Collator();
-      collatorLocale = col.resolvedOptions().locale || '';
-    }
-  } catch {}
-
-  try {
-    if (targetWin.Intl?.NumberFormat) {
-      const nf = new targetWin.Intl.NumberFormat();
-      numberFormatLocale = nf.resolvedOptions().locale || '';
-    }
-  } catch {}
-
-  try {
-    const d = new targetWin.Date();
-    const lds = d.toLocaleDateString();
-    const lts = d.toLocaleTimeString();
-    dateLocaleStringHasChinese = /[\u4e00-\u9fa5]/.test(lds + lts);
-  } catch {}
-
+  // 6. Intl 默认区域：页面不传 locale 时各 Intl 服务实际采用的区域
+  // 日语等语言同样使用汉字，不能凭输出是否含汉字判断，只看解析出的区域
   const isZhLocale = (loc: string) => (loc || '').toLowerCase().startsWith('zh');
-  const intlLeak =
-    isZhLocale(intlLocale) ||
-    isZhLocale(collatorLocale) ||
-    isZhLocale(numberFormatLocale) ||
-    dateFormatHasChinese ||
-    relativeTimeHasChinese ||
-    listFormatHasChinese ||
-    dateLocaleStringHasChinese;
+  const resolved: Record<string, any> = {};
+  for (const service of ['DateTimeFormat', 'RelativeTimeFormat', 'ListFormat', 'Collator', 'NumberFormat', 'PluralRules']) {
+    try {
+      const Service = targetWin.Intl?.[service];
+      if (Service) resolved[service] = new Service().resolvedOptions();
+    } catch {}
+  }
+  const zhServices = Object.keys(resolved).filter(service => isZhLocale(resolved[service]?.locale));
+  const intlLocale = resolved.DateTimeFormat?.locale || '';
 
-  if (intlLeak) {
+  // Date 本地化方法没有 resolvedOptions：默认调用应与显式传入 Intl 默认区域、时区的结果一致
+  const inconsistentDateMethods: string[] = [];
+  if (intlLocale) {
+    const sample = new targetWin.Date();
+    for (const method of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+      try {
+        const explicit = sample[method](intlLocale, { timeZone: resolved.DateTimeFormat.timeZone });
+        if (sample[method]() !== explicit) inconsistentDateMethods.push(method);
+      } catch {}
+    }
+  }
+
+  const intlName = 'Intl 国际化 API 解析 (6 种 Intl 服务 + Date 本地化方法)';
+  if (zhServices.length > 0 || inconsistentDateMethods.length > 0) {
     riskPoints += 25;
+    const zhDetail = zhServices.map(service => `${service}=${resolved[service].locale}`).join(', ');
     checks.push({
       id: 'claude-intl',
-      name: 'Intl 国际化 API 解析 (全套 7 种 Intl 深度扫描)',
+      name: intlName,
       category: 'claude',
       status: 'fail',
-      actualValue: `Locale: ${intlLocale || '未知'}, 日期含中文: ${dateFormatHasChinese ? '是' : '否'}, 相对时间含中文: ${relativeTimeHasChinese ? '是' : '否'}, 列表含中文: ${listFormatHasChinese ? '是' : '否'}`,
-      expectedValue: 'Locale: en-US, 纯英文格式',
-      riskDescription: '全套 Intl 国际化解析中检出中文区域或汉字排版（如“昨天”、“年月日”、“和/、”或“上午/下午”），顶级商业 WAF 依此定性真实语种',
+      actualValue: `Locale: ${intlLocale || '未知'}`
+        + (zhDetail ? `, 中文区域: ${zhDetail}` : '')
+        + (inconsistentDateMethods.length > 0 ? `, 与 Intl 不一致: ${inconsistentDateMethods.join(', ')}` : ''),
+      expectedValue: '各 Intl 服务默认区域非中文，Date 本地化输出与 Intl 一致',
+      riskDescription: '页面不指定区域时，Intl 服务解析出中文区域，或 Date 本地化输出与 Intl 默认区域、时区不一致，网站可据此推断真实语种与时区',
       recommendation: '在 VanishMe 中开启语言与时区协同伪装'
     });
   } else {
     checks.push({
       id: 'claude-intl',
-      name: 'Intl 国际化 API 解析 (全套 7 种 Intl 深度扫描)',
+      name: intlName,
       category: 'claude',
       status: 'pass',
-      actualValue: `Locale: ${intlLocale || 'en-US'} (纯英美海外排版，全套 Intl API 严格校验)`,
-      expectedValue: '海外区域',
-      riskDescription: 'Intl 格式化行为与海外环境一致'
+      actualValue: `Locale: ${intlLocale || '未知'}（无中文区域，Date 本地化输出与 Intl 一致）`,
+      expectedValue: '非中文区域，各 API 一致',
+      riskDescription: 'Intl 默认区域与 Date 本地化行为一致'
     });
   }
 
@@ -534,9 +500,9 @@ export function evaluateChineseRisk(
       languageValue: navLang,
       languagesLeaked: hasChineseInLangs,
       languagesValue: navLangs,
-      intlLocaleLeaked: intlLocale.toLowerCase().startsWith('zh'),
+      intlLocaleLeaked: zhServices.length > 0,
       intlLocaleValue: intlLocale,
-      intlFormatLeaked: dateFormatHasChinese,
+      intlFormatLeaked: inconsistentDateMethods.length > 0,
       chineseFontsDetected: fontScan.detected,
       chineseFontsMasked: fontScan.masked,
       chineseVoicesDetected: voices,
