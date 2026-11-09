@@ -105,19 +105,48 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
   const offsetAt = createZoneOffset(OriginalDateTimeFormat, NativeDate.UTC, targetTimezone, config.offsetMinutes);
   const timeZoneNameParts = createPartsFormatter(OriginalDateTimeFormat, { timeZone: targetTimezone, timeZoneName: 'long' });
 
-  // 只替换环境中已有的方法，不凭空增加属性
-  const hook = (name: string, impl: Function, original: Function = targetDateProto[name]) => {
+  // 只替换环境中已有的方法，不凭空增加属性；this 不是 Date 时交给原生方法，抛出完全相同的错误
+  const hook = (
+    name: string,
+    impl: (date: any, time: number, args: any[]) => any,
+    original: Function = targetDateProto[name]
+  ) => {
     if (typeof original !== 'function') return;
-    targetDateProto[name] = makeNativeFunction(impl, original, name);
+    targetDateProto[name] = makeNativeFunction(function (this: any, ...args: any[]) {
+      let time: number;
+      try {
+        time = getTime.call(this);
+      } catch {
+        return original.apply(this, args);
+      }
+      return impl(this, time, args);
+    }, original, name);
   };
 
-  // 把目标时区的本地时间写入 scratch 供 getUTC* 读取；超出 TimeClip 范围时平移 400 年，返回年份修正值
+  // 目标时区的本地时间可能略超出 TimeClip 范围：平移 400 年（月、日、星期不变）后再交给原生 UTC 方法
+  const localCycles = (local: number) => local > MAX_TIME ? -1 : local < -MAX_TIME ? 1 : 0;
+
+  // 把本地时间写入 scratch 供 getUTC* 读取，返回年份修正值
   const scratch = new NativeDate(0);
   const loadLocal = (time: number): number => {
     const local = time + offsetAt(time);
-    const cycles = local > MAX_TIME ? -1 : local < -MAX_TIME ? 1 : 0;
+    const cycles = localCycles(local);
     setTime.call(scratch, local + cycles * CYCLE_MS);
     return -cycles * 400;
+  };
+
+  // 本地时间 → UTC，同 ECMAScript UTC()：重叠时取较早的时刻，被跳过的时段按切换前的偏移顺延
+  const toUtc = (local: number): number => {
+    if (isNaN(local)) return NaN;
+    const before = offsetAt(local - MS_PER_DAY);
+    const after = offsetAt(local + MS_PER_DAY);
+    if (before === after) return local - before;
+    const viaBefore = local - before;
+    const viaAfter = local - after;
+    const beforeValid = offsetAt(viaBefore) === before;
+    const afterValid = offsetAt(viaAfter) === after;
+    if (beforeValid && afterValid) return Math.min(viaBefore, viaAfter);
+    return afterValid ? viaAfter : viaBefore;
   };
 
   const timeZoneName = (time: number): string => {
@@ -141,12 +170,9 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
     return `${clock} GMT${sign}${pad(Math.floor(absMinutes / 60))}${pad(absMinutes % 60)} (${timeZoneName(time)})`;
   };
 
-  // 1. Spoof Date.prototype.getTimezoneOffset
-  hook('getTimezoneOffset', function getTimezoneOffset(this: any) {
-    const time = getTime.call(this);
-    // 与 V8 一致：向零取整的分钟数
-    return isNaN(time) ? NaN : Math.trunc(-offsetAt(time) / MS_PER_MINUTE) || 0;
-  }, originals.dateGetTimezoneOffset || targetDateProto.getTimezoneOffset);
+  // 1. Spoof Date.prototype.getTimezoneOffset (V8 返回向零取整的分钟数)
+  hook('getTimezoneOffset', (_, time) => isNaN(time) ? NaN : Math.trunc(-offsetAt(time) / MS_PER_MINUTE) || 0,
+    originals.dateGetTimezoneOffset || targetDateProto.getTimezoneOffset);
 
   // 2. Spoof Intl.DateTimeFormat
   if (OriginalDateTimeFormat) {
@@ -182,20 +208,10 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
   }
 
   // 3. Spoof Date.prototype.toString / toDateString / toTimeString
-  hook('toString', function toString(this: any) {
-    const time = getTime.call(this);
-    if (isNaN(time)) return 'Invalid Date';
-    const yearFix = loadLocal(time);
-    return `${datePart(yearFix)} ${timePart(time)}`;
-  }, originals.dateToString || targetDateProto.toString);
-
-  hook('toDateString', function toDateString(this: any) {
-    const time = getTime.call(this);
-    return isNaN(time) ? 'Invalid Date' : datePart(loadLocal(time));
-  });
-
-  hook('toTimeString', function toTimeString(this: any) {
-    const time = getTime.call(this);
+  hook('toString', (_, time) => isNaN(time) ? 'Invalid Date' : `${datePart(loadLocal(time))} ${timePart(time)}`,
+    originals.dateToString || targetDateProto.toString);
+  hook('toDateString', (_, time) => isNaN(time) ? 'Invalid Date' : datePart(loadLocal(time)));
+  hook('toTimeString', (_, time) => {
     if (isNaN(time)) return 'Invalid Date';
     loadLocal(time);
     return timePart(time);
@@ -243,9 +259,40 @@ export function installTimezoneSpoof(config: TimezoneConfig, targetWindow: any =
   };
   for (const name of Object.keys(localGetters)) {
     const read = localGetters[name];
-    hook(name, function (this: any) {
-      const time = getTime.call(this);
-      return isNaN(time) ? NaN : read(loadLocal(time));
+    hook(name, (_, time) => isNaN(time) ? NaN : read(loadLocal(time)));
+  }
+
+  // 6. Spoof local-time setters：在本地时间上执行对应的原生 UTC setter，再换算回 UTC。
+  // 参数转换、进位与无效日期都由原生 setter 处理
+  const localSetters: Record<string, Function> = {
+    setFullYear: targetDateProto.setUTCFullYear,
+    setMonth: targetDateProto.setUTCMonth,
+    setDate: targetDateProto.setUTCDate,
+    setHours: targetDateProto.setUTCHours,
+    setMinutes: targetDateProto.setUTCMinutes,
+    setSeconds: targetDateProto.setUTCSeconds,
+    setMilliseconds: targetDateProto.setUTCMilliseconds
+  };
+  for (const name of Object.keys(localSetters)) {
+    const utcSetter = localSetters[name];
+    if (typeof utcSetter !== 'function') continue;
+    hook(name, (date, time, args) => {
+      const local = isNaN(time) ? NaN : time + offsetAt(time);
+      const cycles = localCycles(local);
+      const updated = utcSetter.apply(new NativeDate(local + cycles * CYCLE_MS), args);
+      // setFullYear 直接给定年份，不需要移回
+      return setTime.call(date, toUtc(name === 'setFullYear' ? updated : updated - cycles * CYCLE_MS));
     });
   }
+
+  // Annex B setYear：0–99 视为 1900–1999 年，无效日期从 +0 开始
+  const setUTCFullYear = targetDateProto.setUTCFullYear;
+  hook('setYear', (date, time, args) => {
+    const year = +args[0];
+    if (isNaN(year)) return setTime.call(date, NaN);
+    const integer = Math.trunc(year);
+    const local = isNaN(time) ? 0 : time + offsetAt(time);
+    const base = new NativeDate(local + localCycles(local) * CYCLE_MS);
+    return setTime.call(date, toUtc(setUTCFullYear.call(base, integer >= 0 && integer <= 99 ? 1900 + integer : integer)));
+  });
 }
