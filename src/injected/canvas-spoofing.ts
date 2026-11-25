@@ -1,4 +1,5 @@
 import type { CanvasConfig } from '../shared/types';
+import { makeNativeFunction } from './utils';
 
 const FONT_SIZE_PATTERN =
   /(?:^|\s)(?:xx-small|x-small|small|medium|large|x-large|xx-large|xxx-large|larger|smaller|(?:\d*\.)?\d+(?:px|pt|pc|in|cm|mm|q|em|rem|ex|ch|lh|rlh|vw|vh|vmin|vmax|%))(?:\/(?:normal|[\d.]+(?:px|pt|pc|in|cm|mm|q|em|rem|ex|ch|lh|rlh|vw|vh|vmin|vmax|%)?))?(?=\s|$)/i;
@@ -90,120 +91,116 @@ function getFallbackFont(font: string, targetFontKeys: Set<string>): string | nu
   return `${prefix} ${fallbackFamilies.length > 0 ? fallbackFamilies.join(', ') : 'monospace'}`;
 }
 
-export function setupCanvasSpoofing(config: CanvasConfig) {
-  if (!config.enabled || !config.spoofFonts) {
+const activeTargetFontKeys = new Set<string>();
+const patchedCanvasWindows = new WeakSet<any>();
+
+export function setupCanvasSpoofing(
+  config: CanvasConfig,
+  targetWindow: any = typeof window !== 'undefined' ? window : globalThis
+) {
+  activeTargetFontKeys.clear();
+  if (config?.enabled && config?.spoofFonts && Array.isArray(config.targetFonts)) {
+    for (const font of config.targetFonts) {
+      activeTargetFontKeys.add(fontFamilyKey(font));
+    }
+  }
+
+  // Only expose masked font keys on extension diagnostic pages; never pollute regular web globals.
+  try {
+    const protocol = targetWindow?.location?.protocol;
+    if (protocol === 'chrome-extension:' || protocol === 'moz-extension:' || protocol === 'extension:') {
+      (targetWindow as any).__vm_masked_fonts = activeTargetFontKeys;
+    }
+  } catch {}
+
+  if (!config?.enabled || !config?.spoofFonts) {
     return;
   }
 
-  // 保存原始方法
-  const originalMeasureText = CanvasRenderingContext2D.prototype.measureText;
-  const originalGetContext = HTMLCanvasElement.prototype.getContext;
-  const targetFontKeys = new Set(config.targetFonts.map(fontFamilyKey));
-  try {
-    (window as any).__vm_masked_fonts = targetFontKeys;
-  } catch {}
+  if (!targetWindow || patchedCanvasWindows.has(targetWindow)) {
+    return;
+  }
+  patchedCanvasWindows.add(targetWindow);
 
-  function measureTextWithFontFallback(ctx: CanvasRenderingContext2D, text: string): TextMetrics {
-    if (ctx.font && targetFontKeys.size > 0) {
-      const fallbackFont = getFallbackFont(ctx.font, targetFontKeys);
-      if (fallbackFont) {
-        const originalFont = ctx.font;
-        ctx.font = fallbackFont;
+  const patchContextProto = (proto: any) => {
+    if (!proto || typeof proto.measureText !== 'function') return;
+    const originalMeasureText = proto.measureText;
 
-        try {
-          return originalMeasureText.call(ctx, text);
-        } finally {
-          ctx.font = originalFont;
+    const measureTextWrapper = function measureText(this: any, text: string): TextMetrics {
+      if (this && typeof this.font === 'string' && activeTargetFontKeys.size > 0) {
+        const fallbackFont = getFallbackFont(this.font, activeTargetFontKeys);
+        if (fallbackFont) {
+          const originalFont = this.font;
+          this.font = fallbackFont;
+          try {
+            return originalMeasureText.call(this, text);
+          } finally {
+            this.font = originalFont;
+          }
         }
       }
-    }
-
-    return originalMeasureText.call(ctx, text);
-  }
-
-  // 创建直接函数替换（不用 Proxy）
-  function createMeasureTextInterceptor() {
-    return function measureText(this: CanvasRenderingContext2D, text: string): TextMetrics {
-      return measureTextWithFontFallback(this, text);
+      return originalMeasureText.call(this, text);
     };
-  }
 
-  // 劫持 HTMLCanvasElement.prototype.getContext
-  HTMLCanvasElement.prototype.getContext = new Proxy(originalGetContext, {
-    apply(target, thisArg, args: any) {
-      const context = Reflect.apply(target, thisArg, args);
-
-      // 如果是 2d context，劫持它的 measureText
-      if (context && args[0] === '2d' && 'measureText' in context) {
-        const ctx = context as CanvasRenderingContext2D;
-        const measureTextWrapper = createMeasureTextInterceptor();
-
-        // 直接替换实例的 measureText
-        Object.defineProperty(ctx, 'measureText', {
-          value: measureTextWrapper,
-          writable: true,
-          enumerable: false,
-          configurable: true
-        });
-      }
-
-      return context;
-    }
-  });
-
-  // 同时劫持原型链上的 measureText（双保险）
-  const prototypeMeasureText = function(this: CanvasRenderingContext2D, text: string): TextMetrics {
-    return measureTextWithFontFallback(this, text);
+    proto.measureText = makeNativeFunction(measureTextWrapper, originalMeasureText, 'measureText');
   };
 
-  CanvasRenderingContext2D.prototype.measureText = prototypeMeasureText;
+  patchContextProto(targetWindow.CanvasRenderingContext2D?.prototype);
+  patchContextProto(targetWindow.OffscreenCanvasRenderingContext2D?.prototype);
 
-  // 隐藏修改痕迹 - toString
-  Object.defineProperty(prototypeMeasureText, 'toString', {
-    value: function() {
-      return 'function measureText() { [native code] }';
-    },
-    writable: true,
-    configurable: true,
-    enumerable: false,
-  });
+  const targetFontSetProto = targetWindow.FontFaceSet?.prototype;
+  const targetDocFonts = targetWindow.document?.fonts;
 
-  // 劫持 document.fonts.check() API
-  if (document.fonts && document.fonts.check) {
-    const originalCheck = document.fonts.check.bind(document.fonts);
-    document.fonts.check = function(font: string, text?: string) {
-      if (font && typeof font === 'string') {
-        const parsedFallback = getFallbackFont(font, targetFontKeys);
+  const fontCheckTarget = (targetFontSetProto && typeof targetFontSetProto.check === 'function')
+    ? targetFontSetProto
+    : (targetDocFonts && typeof targetDocFonts.check === 'function' ? targetDocFonts : null);
+
+  if (fontCheckTarget) {
+    const originalCheck = fontCheckTarget.check;
+    const wrappedCheck = function check(this: any, font: string, text?: string): boolean {
+      if (activeTargetFontKeys.size > 0 && font && typeof font === 'string') {
+        const parsedFallback = getFallbackFont(font, activeTargetFontKeys);
         if (parsedFallback) {
-          return false; // 返回 false 表示字体不存在
+          if (
+            this !== targetWindow.document?.fonts &&
+            !(targetWindow.FontFaceSet && this instanceof targetWindow.FontFaceSet)
+          ) {
+            return arguments.length >= 2
+              ? originalCheck.call(this, font, text)
+              : originalCheck.call(this, font);
+          }
+          return false;
         }
       }
-      return originalCheck(font, text);
+      return arguments.length >= 2
+        ? originalCheck.call(this, font, text)
+        : originalCheck.call(this, font);
     };
+    fontCheckTarget.check = makeNativeFunction(wrappedCheck, originalCheck, 'check');
   }
 
-  // 劫持 FontFaceSet 的迭代器 - 更底层的字体检测
-  if (typeof FontFaceSet !== 'undefined' && document.fonts) {
-    const originalForEach = FontFaceSet.prototype.forEach;
-    if (originalForEach) {
-      FontFaceSet.prototype.forEach = new Proxy(originalForEach, {
-        apply(target, thisArg, args) {
-          // 过滤掉目标字体
-          const callback = args[0];
-          if (typeof callback === 'function') {
-            const wrappedCallback = function(fontFace: any, ...rest: any[]) {
-              if (fontFace && fontFace.family) {
-                if (targetFontKeys.has(fontFamilyKey(fontFace.family))) {
-                  return; // 跳过这个字体
-                }
-              }
-              return callback(fontFace, ...rest);
-            };
-            args[0] = wrappedCallback;
+  const fontForEachTarget = (targetFontSetProto && typeof targetFontSetProto.forEach === 'function')
+    ? targetFontSetProto
+    : (targetDocFonts && typeof targetDocFonts.forEach === 'function' ? targetDocFonts : null);
+
+  if (fontForEachTarget) {
+    const originalForEach = fontForEachTarget.forEach;
+    const wrappedForEach = function forEach(this: any, callback: any, thisArg?: any) {
+      if (typeof callback === 'function' && activeTargetFontKeys.size > 0) {
+        const wrappedCallback = function(this: any, fontFace: any, ...rest: any[]) {
+          if (fontFace && fontFace.family && activeTargetFontKeys.has(fontFamilyKey(fontFace.family))) {
+            return;
           }
-          return Reflect.apply(target, thisArg, args);
-        }
-      });
-    }
+          return callback.call(this, fontFace, ...rest);
+        };
+        return arguments.length >= 2
+          ? originalForEach.call(this, wrappedCallback, thisArg)
+          : originalForEach.call(this, wrappedCallback);
+      }
+      return arguments.length >= 2
+        ? originalForEach.call(this, callback, thisArg)
+        : originalForEach.call(this, callback);
+    };
+    fontForEachTarget.forEach = makeNativeFunction(wrappedForEach, originalForEach, 'forEach');
   }
 }
