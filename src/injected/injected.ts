@@ -9,6 +9,7 @@ import { installAntiDetection } from './anti-detection';
 import { setupCanvasSpoofing } from './canvas-spoofing';
 import { installSpeechSpoof } from './speech';
 import { installWebRTCSpoof } from './webrtc';
+import { installWorkerSpoof } from './worker';
 
 (function() {
   // 用户脚本同步传入的配置，读取后立即删除，页面脚本运行前不留痕迹。
@@ -39,6 +40,9 @@ import { installWebRTCSpoof } from './webrtc';
     protectedWindows.add(targetWin);
 
     try {
+      if (targetWin !== window) {
+        installAntiDetection(targetWin);
+      }
       if (config.geolocation && config.geolocation.enabled) {
         installGeolocationSpoof(config.geolocation, targetWin);
         installPermissionsSpoof(config.geolocation, targetWin);
@@ -49,6 +53,12 @@ import { installWebRTCSpoof } from './webrtc';
       if (config.language && config.language.enabled) {
         installLanguageSpoof(config.language, targetWin);
         installSpeechSpoof(targetWin);
+      }
+      if (config.language?.enabled || config.timezone?.enabled) {
+        installWorkerSpoof(() => activeConfig, targetWin);
+      }
+      if (targetWin !== window && config.canvas && config.canvas.enabled) {
+        setupCanvasSpoofing(config.canvas, targetWin);
       }
       if (config.webrtc && config.webrtc.enabled) {
         installWebRTCSpoof(config.webrtc, targetWin);
@@ -76,9 +86,9 @@ import { installWebRTCSpoof } from './webrtc';
         installIframeHooks();
       }
       applyConfigToWindow(config, window);
-      if (config.canvas && config.canvas.enabled) {
-        log('Installing Canvas spoof');
-        setupCanvasSpoofing(config.canvas);
+      if (config.canvas) {
+        if (config.canvas.enabled) log('Installing Canvas spoof');
+        setupCanvasSpoofing(config.canvas, window);
       }
       log('All spoofs installed successfully');
     } catch (error) {
