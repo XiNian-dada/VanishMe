@@ -258,7 +258,8 @@ function loadInjected(cached, boot) {
   const stub = {
     isSecurityChallenge: () => false, isSiteEnabled: (_host, config) => config.globalEnabled, saveOriginalMethods() {},
     makeNativeFunction: fn => fn, createNativeGetter: (_name, fn) => fn,
-    installAntiDetection: () => calls.push('anti'), installLanguageSpoof: () => calls.push('language'), installSpeechSpoof() {}
+    installAntiDetection: () => calls.push('anti'), installLanguageSpoof: () => calls.push('language'), installSpeechSpoof() {},
+    installWorkerSpoof() {}, setupCanvasSpoofing() {}
   };
   const source = transpile(readFileSync(resolve(root, 'src/injected/injected.ts'), 'utf8'));
   vm.runInContext(`(function(require,exports) {${source}\n})`, context)(() => stub, {});

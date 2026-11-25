@@ -829,3 +829,349 @@ test('Intl classes and Language getters: 100% prototype purity and Illegal invoc
   // 4. SpeechSynthesis instance has no own getVoices property
   assert.equal(Object.prototype.hasOwnProperty.call(mockWin.speechSynthesis, 'getVoices'), false, 'speechSynthesis must not have own getVoices property');
 });
+
+function createFreshRealmOverrides() {
+  const esBuiltins = vm.runInNewContext(
+    '({ Function, Date, Intl, Error, TypeError, Number, String, Array, Object, Proxy, Reflect, Set, Map, WeakMap, WeakSet, Math, RegExp, Promise, JSON, encodeURIComponent, decodeURIComponent })'
+  );
+  return {
+    ...esBuiltins,
+    URL,
+    setTimeout,
+    clearTimeout,
+    atob
+  };
+}
+
+test('Cross-realm lies() audit passes for Function.prototype.toString and Canvas measureText/FontFaceSet', () => {
+  const realm = createFreshRealmOverrides();
+  const iframeRealm = vm.runInNewContext('({ Function, TypeError })');
+  const crossToString = iframeRealm.Function.prototype.toString;
+  const isCrossNative = (fn) => /\{\s*\[native code\]\s*\}\s*$/.test(crossToString.call(fn));
+
+  const getContextCalls = [];
+  class MockCanvasContext2D {
+    constructor() {
+      this.font = '10px sans-serif';
+    }
+  }
+  const origMeasureText = {
+    measureText(text) {
+      return { width: this.font.includes('PingFang SC') ? 123 : 50 + String(text).length };
+    }
+  }.measureText;
+  MockCanvasContext2D.prototype.measureText = origMeasureText;
+
+  class MockHTMLCanvasElement {
+    getContext(type) {
+      getContextCalls.push(type);
+      return new MockCanvasContext2D();
+    }
+  }
+  const origGetContext = MockHTMLCanvasElement.prototype.getContext;
+
+  const fontCheckArgs = [];
+  class MockFontFaceSet {
+    check(...args) {
+      fontCheckArgs.push(args);
+      return args[0].includes('Arial');
+    }
+    forEach(cb, thisArg) {
+      cb.call(thisArg, { family: 'PingFang SC' });
+      cb.call(thisArg, { family: 'Arial' });
+    }
+  }
+  const docFonts = new MockFontFaceSet();
+
+  const mockWin = {
+    ...realm,
+    location: { protocol: 'https:', hostname: 'who.1ms.dog' },
+    CanvasRenderingContext2D: MockCanvasContext2D,
+    HTMLCanvasElement: MockHTMLCanvasElement,
+    FontFaceSet: MockFontFaceSet,
+    document: { fonts: docFonts }
+  };
+
+  const { load } = createModuleLoader({ ...realm, window: mockWin });
+  const { installAntiDetection } = load('../src/injected/anti-detection');
+  const { setupCanvasSpoofing } = load('../src/injected/canvas-spoofing');
+
+  installAntiDetection(mockWin);
+  setupCanvasSpoofing({
+    enabled: true,
+    spoofFonts: true,
+    targetFonts: ['PingFang SC', 'Microsoft YaHei']
+  }, mockWin);
+
+  // 1. Function.prototype.toString stealth (including cross-realm)
+  assert.equal(isCrossNative(mockWin.Function.prototype.toString), true);
+  assert.equal(mockWin.Function.prototype.toString.call(mockWin.Function.prototype.toString), 'function toString() { [native code] }');
+  assert.equal(Object.prototype.hasOwnProperty.call(mockWin.Function.prototype.toString, 'prototype'), false);
+  assert.throws(() => new mockWin.Function.prototype.toString(), { name: 'TypeError' });
+  assert.throws(() => mockWin.Function.prototype.toString.call({}), { name: 'TypeError' });
+
+  // 2. CanvasRenderingContext2D.prototype.measureText stealth & functionality
+  const mt = MockCanvasContext2D.prototype.measureText;
+  assert.equal(isCrossNative(mt), true, 'measureText must pass fresh iframe Function.prototype.toString');
+  assert.equal(mockWin.Function.prototype.toString.call(mt), 'function measureText() { [native code] }');
+  assert.equal(Object.prototype.hasOwnProperty.call(mt, 'prototype'), false, 'measureText must have no .prototype');
+  assert.equal(Object.prototype.hasOwnProperty.call(mt, 'toString'), false, 'measureText must not have own toString');
+  assert.throws(() => new mt(), { name: 'TypeError' });
+
+  // HTMLCanvasElement.prototype.getContext must not be hijacked or stamp own measureText on contexts
+  assert.equal(MockHTMLCanvasElement.prototype.getContext, origGetContext);
+  const ctx = new MockHTMLCanvasElement().getContext('2d');
+  assert.equal(Object.prototype.hasOwnProperty.call(ctx, 'measureText'), false);
+  assert.equal(getContextCalls.length, 1);
+
+  // PingFang SC is masked to fallback sans-serif; Arial is untouched
+  ctx.font = '72px "PingFang SC", sans-serif';
+  const maskedRes = ctx.measureText('Who');
+  assert.equal(maskedRes.width, 53);
+  assert.equal(ctx.font, '72px "PingFang SC", sans-serif', 'ctx.font must be restored after measurement');
+
+  ctx.font = '72px Arial, sans-serif';
+  assert.equal(ctx.measureText('Who').width, 53);
+
+  // 3. __vm_masked_fonts is hidden on web pages, visible on extension diagnostic pages
+  assert.equal('__vm_masked_fonts' in mockWin, false, 'Web pages must not expose __vm_masked_fonts');
+
+  const extWin = { ...mockWin, location: { protocol: 'chrome-extension:', hostname: 'ext' } };
+  setupCanvasSpoofing({
+    enabled: true,
+    spoofFonts: true,
+    targetFonts: ['PingFang SC']
+  }, extWin);
+  assert.equal(extWin.__vm_masked_fonts instanceof realm.Set, true);
+  assert.equal(extWin.__vm_masked_fonts.has('pingfangsc'), true);
+
+  // 4. FontFaceSet.prototype.check & forEach
+  assert.equal(docFonts.check('16px "PingFang SC"'), false);
+  assert.equal(docFonts.check('16px Arial'), true);
+  assert.equal(fontCheckArgs[0].length, 1, 'check() must not pass trailing undefined text arg');
+
+  const seenFonts = [];
+  docFonts.forEach((f) => seenFonts.push(f.family));
+  assert.deepEqual(seenFonts, ['Arial']);
+});
+
+test('Dynamic DST timezone calculation and Date constructor alignment', () => {
+  const realm = createFreshRealmOverrides();
+  const iframeRealm = vm.runInNewContext('({ Function })');
+  const crossToString = iframeRealm.Function.prototype.toString;
+
+  const mockWin = {
+    ...realm,
+    Intl: realm.Intl,
+    Date: realm.Date
+  };
+
+  const { load } = createModuleLoader({ ...realm, window: mockWin });
+  const { installAntiDetection } = load('../src/injected/anti-detection');
+  const { installTimezoneSpoof } = load('../src/injected/timezone');
+
+  installAntiDetection(mockWin);
+  // Intentionally pass stale summer offset (420) for America/Los_Angeles
+  installTimezoneSpoof({
+    enabled: true,
+    timezone: 'America/Los_Angeles',
+    offsetMinutes: 420
+  }, mockWin, 'en-US');
+
+  // 1. Winter date (PST = UTC-8 = 480 minutes), despite stale config.offsetMinutes = 420
+  const winter = new mockWin.Date('2026-11-25T12:00:00Z');
+  assert.equal(winter.getTimezoneOffset(), 480);
+  assert.match(winter.toString(), /GMT-0800 \(Pacific Standard Time\)/);
+  assert.equal(winter.toDateString(), 'Wed Nov 25 2026');
+
+  const winterRollover = new mockWin.Date('2026-11-25T06:00:00Z');
+  assert.equal(winterRollover.toDateString(), 'Tue Nov 24 2026');
+
+  // 2. Summer date (PDT = UTC-7 = 420 minutes)
+  const summer = new mockWin.Date('2026-07-15T12:00:00Z');
+  assert.equal(summer.getTimezoneOffset(), 420);
+  assert.match(summer.toString(), /GMT-0700 \(Pacific Daylight Time\)/);
+
+  // 3. who.1ms.dog weekInfo probe: new Date(2024, 0, 7) must align with America/Los_Angeles Sunday
+  const jan7 = new mockWin.Date(2024, 0, 7);
+  assert.equal(jan7.toISOString(), '2024-01-07T08:00:00.000Z');
+  assert.equal(jan7.getDay(), 0);
+  assert.equal(new mockWin.Intl.DateTimeFormat('en-US', { weekday: 'long' }).format(jan7), 'Sunday');
+
+  // 4. Local datetime string vs explicit UTC / date-only ISO strings
+  const localIso = new mockWin.Date('2024-01-07T00:00:00');
+  assert.equal(localIso.toISOString(), '2024-01-07T08:00:00.000Z');
+  assert.equal(mockWin.Date.parse('2024-01-07T00:00:00'), Date.parse('2024-01-07T08:00:00Z'));
+
+  const dateOnly = new mockWin.Date('2024-01-07');
+  assert.equal(dateOnly.toISOString(), '2024-01-07T00:00:00.000Z');
+
+  const explicitUtc = new mockWin.Date('2024-01-07T00:00:00Z');
+  assert.equal(explicitUtc.toISOString(), '2024-01-07T00:00:00.000Z');
+
+  // 5. Date() called without new + instanceof + constructor stealth
+  const calledAsFn = mockWin.Date();
+  assert.equal(typeof calledAsFn, 'string');
+  assert.match(calledAsFn, /GMT-0[78]00/);
+  assert.equal(winter instanceof mockWin.Date, true);
+  assert.equal(mockWin.Date.prototype.constructor, mockWin.Date);
+  assert.equal(/\{\s*\[native code\]\s*\}\s*$/.test(crossToString.call(mockWin.Date)), true);
+  assert.equal(/\{\s*\[native code\]\s*\}\s*$/.test(crossToString.call(mockWin.Date.prototype.toDateString)), true);
+});
+
+test('Worker spoofing keeps WorkerNavigator languages, Intl timeZone, and Date consistent and intercepts Blob/Data Workers', () => {
+  const realm = createFreshRealmOverrides();
+  const iframeRealm = vm.runInNewContext('({ Function })');
+  const crossToString = iframeRealm.Function.prototype.toString;
+
+  const { load } = createModuleLoader(realm);
+  const { buildWorkerBootstrap, installWorkerSpoof } = load('../src/injected/worker');
+
+  const config = {
+    enabled: true,
+    debugMode: false,
+    geolocation: { enabled: false, latitude: 0, longitude: 0, accuracy: 50, randomize: false, randomRadiusMeters: 0, spoofPermission: false },
+    timezone: { enabled: true, timezone: 'America/Los_Angeles', offsetMinutes: 420 },
+    language: { enabled: true, language: 'en-US', languages: ['en-US', 'en'], acceptLanguage: 'en-US,en;q=0.9' },
+    canvas: { enabled: false, spoofFonts: false, targetFonts: [] },
+    webrtc: { enabled: false, policy: 'disable_non_proxied_udp' }
+  };
+
+  const bootstrap = buildWorkerBootstrap(config);
+  assert.ok(bootstrap.length > 0);
+
+  // 1. Execute bootstrap inside an isolated DedicatedWorkerGlobalScope simulation
+  const workerRealm = vm.createContext(createFreshRealmOverrides());
+  workerRealm.self = workerRealm;
+  workerRealm.globalThis = workerRealm;
+  vm.runInContext(`
+    class WorkerNavigator {}
+    Object.defineProperty(WorkerNavigator.prototype, 'language', {
+      get() {
+        if (!(this instanceof WorkerNavigator)) throw new TypeError('Illegal invocation');
+        return 'zh-CN';
+      },
+      configurable: true,
+      enumerable: true
+    });
+    Object.defineProperty(WorkerNavigator.prototype, 'languages', {
+      get() {
+        if (!(this instanceof WorkerNavigator)) throw new TypeError('Illegal invocation');
+        return Object.freeze(['zh-CN', 'zh']);
+      },
+      configurable: true,
+      enumerable: true
+    });
+    globalThis.WorkerNavigator = WorkerNavigator;
+    globalThis.navigator = new WorkerNavigator();
+  `, workerRealm);
+
+  vm.runInContext(bootstrap, workerRealm);
+
+  const workerProbe = vm.runInContext(`({
+    lang: navigator.language,
+    langs: [...(navigator.languages || [])].join(),
+    tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    locale: Intl.DateTimeFormat().resolvedOptions().locale,
+    nfLocale: new Intl.NumberFormat().resolvedOptions().locale,
+    winterOffset: new Date('2026-11-25T12:00:00Z').getTimezoneOffset(),
+    summerOffset: new Date('2026-07-15T12:00:00Z').getTimezoneOffset(),
+    sunday: new Intl.DateTimeFormat('en-US', { weekday: 'long' }).format(new Date(2024, 0, 7)),
+    fnToStr: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'languages').get),
+    dateToStr: Function.prototype.toString.call(Date.prototype.getTimezoneOffset),
+    hasProto: 'prototype' in Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'languages').get
+  })`, workerRealm);
+
+  assert.equal(workerProbe.lang, 'en-US');
+  assert.equal(workerProbe.langs, 'en-US,en');
+  assert.equal(workerProbe.tz, 'America/Los_Angeles');
+  assert.equal(workerProbe.locale, 'en-US');
+  assert.equal(workerProbe.nfLocale, 'en-US');
+  assert.equal(workerProbe.winterOffset, 480);
+  assert.equal(workerProbe.summerOffset, 420);
+  assert.equal(workerProbe.sunday, 'Sunday');
+  assert.equal(workerProbe.fnToStr, 'function get languages() { [native code] }');
+  assert.equal(workerProbe.dateToStr, 'function getTimezoneOffset() { [native code] }');
+  assert.equal(workerProbe.hasProto, false);
+  assert.throws(
+    () => vm.runInContext("Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'language').get.call({})", workerRealm),
+    { name: 'TypeError' }
+  );
+
+  // 2. Verify installWorkerSpoof intercepts classic Blob, module Blob, Data URL, and passes through remote URLs
+  let blobId = 0;
+  const storedBlobs = new Map();
+  const revokedUrls = [];
+
+  class MockBlob {
+    constructor(parts, opts = {}) {
+      this.parts = parts;
+      this.type = opts.type || '';
+      this.size = parts.length;
+    }
+    slice() { return this; }
+  }
+  const MockURL = {
+    createObjectURL(blob) {
+      const id = `blob:https://who.1ms.dog/${++blobId}`;
+      storedBlobs.set(id, blob);
+      return id;
+    },
+    revokeObjectURL(url) {
+      revokedUrls.push(url);
+      storedBlobs.delete(url);
+    }
+  };
+  class MockWorker {
+    constructor(url, options) {
+      this.url = url;
+      this.options = options;
+    }
+  }
+
+  const hostWin = {
+    ...realm,
+    Blob: MockBlob,
+    URL: MockURL,
+    Worker: MockWorker
+  };
+  installWorkerSpoof(() => config, hostWin);
+
+  // Classic Blob Worker
+  const origBlob = new hostWin.Blob(['postMessage(1);'], { type: 'text/javascript' });
+  const origUrl = hostWin.URL.createObjectURL(origBlob);
+  const classicWorker = new hostWin.Worker(origUrl);
+  assert.notEqual(classicWorker.url, origUrl);
+  assert.equal(classicWorker instanceof hostWin.Worker, true);
+  assert.equal(hostWin.Worker.prototype.constructor, hostWin.Worker);
+  assert.equal(/\{\s*\[native code\]\s*\}\s*$/.test(crossToString.call(hostWin.Worker)), true);
+  const wrappedClassicBlob = storedBlobs.get(classicWorker.url);
+  assert.equal(wrappedClassicBlob.parts[0], bootstrap);
+  assert.equal(wrappedClassicBlob.parts[2], origBlob);
+
+  // Module Blob Worker
+  const modWorker = new hostWin.Worker(origUrl, { type: 'module' });
+  const wrappedModBlob = storedBlobs.get(modWorker.url);
+  assert.match(wrappedModBlob.parts[0], /^import "blob:https:\/\/who\.1ms\.dog\/\d+";\n$/);
+  assert.equal(wrappedModBlob.parts[1], origBlob);
+
+  // Same-origin file URL untouched
+  const fileWorker = new hostWin.Worker('/assets/app.js');
+  assert.equal(fileWorker.url, '/assets/app.js');
+
+  // Data URL Worker wrapped
+  const dataWorker = new hostWin.Worker('data:text/javascript,postMessage(2)');
+  assert.ok(dataWorker.url.startsWith('data:text/javascript;charset=utf-8,'));
+  const decodedData = decodeURIComponent(dataWorker.url.slice('data:text/javascript;charset=utf-8,'.length));
+  assert.ok(decodedData.startsWith(bootstrap));
+  assert.ok(decodedData.endsWith('postMessage(2)'));
+});
+
+test('DEFAULT_CONFIG includes 1ms.dog detection domain out of the box', () => {
+  const { load } = createModuleLoader({ URL });
+  const { DEFAULT_CONFIG } = load('../src/shared/defaults');
+  const { isSiteEnabled } = load('../src/shared/domain-matcher');
+
+  assert.equal(isSiteEnabled('who.1ms.dog', DEFAULT_CONFIG), true);
+  assert.equal(isSiteEnabled('1ms.dog', DEFAULT_CONFIG), true);
+});

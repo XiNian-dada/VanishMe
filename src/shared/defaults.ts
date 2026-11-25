@@ -146,6 +146,8 @@ export const DEFAULT_CONFIG: PrivacyConfig = {
     '*.whoer.net',
     'ipinfo.io',
     '*.ipinfo.io',
+    '1ms.dog',
+    '*.1ms.dog',
 
     // AI 网站
     'chatgpt.com',
