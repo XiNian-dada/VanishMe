@@ -15,8 +15,7 @@
 ### 2. Timezone（时区）
 - ✅ Enabled
 - Timezone: **America/Los_Angeles**（必须改！）
-- Offset Minutes: **420**（夏令时 UTC-7）或 **480**（冬令时 UTC-8）
-  - 现在7月是夏令时，用 **420**
+- UTC 偏移：无需手动调整。时区名有效时按该时区的规则自动换算，夏令时（UTC-7）与冬令时（UTC-8）自动切换；只有时区名无效时才使用这里填写的固定偏移
 
 ### 3. Language（语言）
 - ✅ Enabled
@@ -33,7 +32,7 @@
 1. 打开 VanishMe 扩展
 2. **不要用 Singapore profile**，选择 "United States"
 3. 修改经纬度到上面的数值
-4. **重点：改时区为 America/Los_Angeles，offset 改为 420**
+4. **重点：改时区为 America/Los_Angeles**（偏移与夏令时会自动换算）
 5. 语言全部改成英文
 6. 点击 Save
 7. 关闭所有标签页

@@ -1,22 +1,115 @@
 import type { TimezoneConfig } from '../shared/types';
+import { localDateBody } from './date-parser';
 import { getOriginals, makeNativeFunction, markAsSpoofed, isSpoofedFunction } from './utils';
 
+const MS_PER_MINUTE = 60000;
+const MS_PER_DAY = 86400000;
+const MAX_TIME = 8.64e15;
+// 400 个公历年恰为 146097 天（整周），平移后月、日、星期都不变
+const CYCLE_MS = 146097 * MS_PER_DAY;
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-function isLocalDateTimeString(input: string): boolean {
-  const s = input.trim();
-  if (!s) return false;
-  // ES spec treats date-only ISO strings (YYYY, YYYY-MM, YYYY-MM-DD) as UTC
-  if (/^[+-]?\d{4,6}(?:-\d{2}){0,2}$/.test(s)) return false;
-  if (/z$/i.test(s)) return false;
-  if (/\b(?:GMT|UTC)\b/i.test(s)) return false;
-  if (/(?:[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\s*|\s)[+-]\d{2}:?\d{2}\s*$/.test(s)) return false;
-  if (/\([^)]+\)\s*$/.test(s)) return false;
-  if (/\b(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT|AKST|AKDT|HST|BST|CET|CEST|EET|EEST|JST|KST|IST|SGT|HKT|AEST|AEDT|NZST|NZDT)\s*$/i.test(s)) {
-    return false;
+const pad = (value: number, length = 2) => String(value).padStart(length, '0');
+
+// 用原始 Intl.DateTimeFormat 预先绑定 formatToParts，不受页面之后改写的影响；时区无效时返回 null
+function createPartsFormatter(
+  DateTimeFormat: any,
+  options: Intl.DateTimeFormatOptions,
+  requireYear = false
+): ((time: number) => Intl.DateTimeFormatPart[]) | null {
+  if (typeof DateTimeFormat !== 'function') return null;
+  try {
+    const instance = new DateTimeFormat('en-US', options);
+    if (typeof instance?.formatToParts !== 'function') return null;
+    const formatToParts = DateTimeFormat.prototype.formatToParts.bind(instance);
+    const probe = formatToParts(0);
+    if (!Array.isArray(probe)) return null;
+    if (requireYear && !probe.some((p: any) => p.type === 'year')) return null;
+    return formatToParts;
+  } catch {
+    return null;
   }
-  return true;
+}
+
+/**
+ * 目标时区在某一时刻相对 UTC 的偏移（毫秒，东正西负），按 IANA 规则计算，含夏令时。
+ * 时区名无效时退回配置中的固定偏移。
+ */
+function createZoneOffset(
+  DateTimeFormat: any,
+  dateUTC: (...args: number[]) => number,
+  timeZone: string,
+  fallbackMinutes: number
+): (time: number) => number {
+  const formatToParts = createPartsFormatter(DateTimeFormat, {
+    timeZone,
+    hourCycle: 'h23',
+    era: 'short',
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: 'numeric',
+    second: 'numeric'
+  }, true);
+  if (!formatToParts || typeof dateUTC !== 'function') {
+    const fixed = -fallbackMinutes * MS_PER_MINUTE;
+    return () => fixed;
+  }
+
+  const compute = (time: number): number => {
+    const clamped = Math.min(MAX_TIME, Math.max(-MAX_TIME, time));
+    const fields: Record<string, number> = {};
+    let beforeChrist = false;
+    for (const part of formatToParts(clamped)) {
+      if (part.type === 'era') beforeChrist = part.value === 'BC';
+      else if (part.type !== 'literal') fields[part.type] = Number(part.value);
+    }
+    const year = beforeChrist ? 1 - fields.year : fields.year;
+    // Date.UTC 把 0–99 年当作 19xx，且结果超出 TimeClip 范围时为 NaN：先平移 400 年再减回
+    const cycles = year <= 99 ? 1 : year > 200000 ? -1 : 0;
+    const wall = dateUTC(year + cycles * 400, fields.month - 1, fields.day, fields.hour, fields.minute, fields.second)
+      - cycles * CYCLE_MS;
+    // formatToParts 只精确到秒
+    return wall - (clamped - (((clamped % 1000) + 1000) % 1000));
+  };
+
+  // 缓存每个 UTC 日零点的偏移；当天首尾偏移相同（当天没有时区切换）时整天复用
+  const dayStartOffsets = new Map<number, number>();
+  const offsetAtDayStart = (day: number): number => {
+    let offset = dayStartOffsets.get(day);
+    if (offset === undefined) {
+      if (dayStartOffsets.size >= 4096) dayStartOffsets.clear();
+      offset = compute(day * MS_PER_DAY);
+      dayStartOffsets.set(day, offset);
+    }
+    return offset;
+  };
+  // 有切换的日子二分查找切换时刻（新偏移生效的第一毫秒）并缓存
+  const transitions = new Map<number, number>();
+  const transitionOn = (day: number): number => {
+    let at = transitions.get(day);
+    if (at === undefined) {
+      const before = offsetAtDayStart(day);
+      let low = day * MS_PER_DAY;
+      at = low + MS_PER_DAY;
+      while (at - low > 1) {
+        const middle = Math.floor((low + at) / 2);
+        if (compute(middle) === before) low = middle;
+        else at = middle;
+      }
+      if (transitions.size >= 4096) transitions.clear();
+      transitions.set(day, at);
+    }
+    return at;
+  };
+  return (time: number): number => {
+    const day = Math.floor(time / MS_PER_DAY);
+    const offset = offsetAtDayStart(day);
+    const next = offsetAtDayStart(day + 1);
+    return offset === next || time < transitionOn(day) ? offset : next;
+  };
 }
 
 export function installTimezoneSpoof(
@@ -29,134 +122,97 @@ export function installTimezoneSpoof(
   const originals = getOriginals();
   const isMainWindow = typeof window !== 'undefined' && targetWindow === window;
   const targetTimezone = config.timezone;
-  const fallbackOffset = config.offsetMinutes;
-
-  const OriginalDate = targetWindow.Date;
-  const OriginalDateTimeFormat = targetWindow.Intl?.DateTimeFormat;
-  const targetDateProto = OriginalDate?.prototype;
+  const NativeDate = targetWindow.Date;
+  const targetDateProto = NativeDate?.prototype;
 
   if (!targetDateProto) return;
 
-  // Prepare cached original Intl formatters before wrapping Intl.DateTimeFormat or Date
-  let partsFormatter: Intl.DateTimeFormat | null = null;
-  let tzDisplayFormatter: Intl.DateTimeFormat | null = null;
+  // 钩子只通过安装时保存的原生方法读写时间值
+  const {
+    getTime, setTime, getUTCFullYear, getUTCMonth, getUTCDate, getUTCDay,
+    getUTCHours, getUTCMinutes, getUTCSeconds, getUTCMilliseconds
+  } = targetDateProto;
+  const { UTC: dateUTC, now: dateNow, parse: nativeParse } = NativeDate;
+  const OriginalDateTimeFormat = targetWindow.Intl?.DateTimeFormat;
+  const offsetAt = createZoneOffset(OriginalDateTimeFormat, dateUTC, targetTimezone, config.offsetMinutes);
+  const timeZoneNameParts = createPartsFormatter(OriginalDateTimeFormat, { timeZone: targetTimezone, timeZoneName: 'long' });
 
-  if (typeof OriginalDateTimeFormat === 'function') {
-    try {
-      const candidateParts = new OriginalDateTimeFormat('en-US', {
-        timeZone: targetTimezone,
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hourCycle: 'h23'
-      });
-      if (typeof candidateParts?.formatToParts === 'function') {
-        const probeParts = candidateParts.formatToParts(new OriginalDate(0));
-        if (Array.isArray(probeParts) && probeParts.some((p: any) => p.type === 'year')) {
-          partsFormatter = candidateParts;
+  // 只替换环境中已有的方法，不凭空增加属性；this 不是 Date 时交给原生方法，抛出完全相同的错误
+  const hook = (
+    name: string,
+    impl: (date: any, time: number, args: any[]) => any,
+    original: Function = targetDateProto[name]
+  ) => {
+    if (typeof original !== 'function') return;
+    const methodHolder = {
+      [name](this: any, ...args: any[]) {
+        let time: number;
+        try {
+          time = getTime.call(this);
+        } catch {
+          return original.apply(this, args);
         }
+        return impl(this, time, args);
       }
-    } catch {}
+    };
+    targetDateProto[name] = makeNativeFunction(methodHolder[name], original, name);
+  };
 
-    try {
-      const candidateDisplay = new OriginalDateTimeFormat('en-US', {
-        timeZone: targetTimezone,
-        timeZoneName: 'long'
-      });
-      if (typeof candidateDisplay?.formatToParts === 'function') {
-        const probeDisplay = candidateDisplay.formatToParts(new OriginalDate(0));
-        if (Array.isArray(probeDisplay)) {
-          tzDisplayFormatter = candidateDisplay;
-        }
-      }
-    } catch {}
-  }
+  // 目标时区的本地时间可能略超出 TimeClip 范围：平移 400 年（月、日、星期不变）后再交给原生 UTC 方法
+  const localCycles = (local: number) => local > MAX_TIME ? -1 : local < -MAX_TIME ? 1 : 0;
 
-  function getOffsetMinutes(utcMs: number): number {
-    if (!partsFormatter || !Number.isFinite(utcMs)) {
-      return fallbackOffset;
-    }
-    try {
-      const parts = partsFormatter.formatToParts(new OriginalDate(utcMs));
-      let year = 0;
-      let month = 0;
-      let day = 0;
-      let hour = 0;
-      let minute = 0;
-      let second = 0;
-      for (const part of parts) {
-        const val = Number(part.value);
-        switch (part.type) {
-          case 'year': year = val; break;
-          case 'month': month = val; break;
-          case 'day': day = val; break;
-          case 'hour': hour = val === 24 ? 0 : val; break;
-          case 'minute': minute = val; break;
-          case 'second': second = val; break;
-        }
-      }
-      const wallDate = new OriginalDate(0);
-      wallDate.setUTCFullYear(year, month - 1, day);
-      wallDate.setUTCHours(hour, minute, second, 0);
-      const utcSecMs = Math.floor(utcMs / 1000) * 1000;
-      const offset = Math.round((utcSecMs - wallDate.getTime()) / 60000);
-      return offset === 0 ? 0 : offset;
-    } catch {
-      return fallbackOffset;
-    }
-  }
+  // 同 ECMAScript TimeClip
+  const timeClip = (time: number) => Math.abs(time) <= MAX_TIME ? time + 0 : NaN;
 
-  function wallTimeToUtcMs(wallUtcMs: number): number {
-    const off1 = getOffsetMinutes(wallUtcMs);
-    let utcMs = wallUtcMs + off1 * 60000;
-    const off2 = getOffsetMinutes(utcMs);
-    if (off2 !== off1) {
-      utcMs = wallUtcMs + off2 * 60000;
-    }
-    return utcMs;
-  }
+  // 把本地时间写入 scratch 供 getUTC* 读取，返回年份修正值
+  const scratch = new NativeDate(0);
+  const loadLocal = (time: number): number => {
+    const local = time + offsetAt(time);
+    const cycles = localCycles(local);
+    setTime.call(scratch, local + cycles * CYCLE_MS);
+    return -cycles * 400;
+  };
 
-  function getTimezoneDisplayName(date: Date): string {
-    if (tzDisplayFormatter) {
-      try {
-        const parts = tzDisplayFormatter.formatToParts(date);
-        const tzPart = parts.find(p => p.type === 'timeZoneName');
-        if (tzPart && tzPart.value) {
-          return tzPart.value;
-        }
-      } catch {}
+  // 本地时间 → UTC，同 ECMAScript UTC()：重叠时取较早的时刻，被跳过的时段按切换前的偏移顺延
+  const toUtc = (local: number): number => {
+    if (isNaN(local)) return NaN;
+    const before = offsetAt(local - MS_PER_DAY);
+    const after = offsetAt(local + MS_PER_DAY);
+    if (before === after) return local - before;
+    const viaBefore = local - before;
+    const viaAfter = local - after;
+    const beforeValid = offsetAt(viaBefore) === before;
+    const afterValid = offsetAt(viaAfter) === after;
+    if (beforeValid && afterValid) return Math.min(viaBefore, viaAfter);
+    return afterValid ? viaAfter : viaBefore;
+  };
+
+  const timeZoneName = (time: number): string => {
+    for (const part of timeZoneNameParts ? timeZoneNameParts(time) : []) {
+      if (part.type === 'timeZoneName') return part.value;
     }
     return targetTimezone;
-  }
+  };
 
-  function formatOffsetSuffix(offsetMinutes: number): string {
-    const absMins = Math.abs(offsetMinutes);
-    const offsetHours = Math.floor(absMins / 60);
-    const offsetMins = absMins % 60;
-    const offsetSign = offsetMinutes > 0 ? '-' : '+';
-    return `GMT${offsetSign}${String(offsetHours).padStart(2, '0')}${String(offsetMins).padStart(2, '0')}`;
-  }
+  // 以下两个函数读取 loadLocal 写入 scratch 的本地时间，格式与 V8 一致
+  const datePart = (yearFix: number): string => {
+    const year = getUTCFullYear.call(scratch) + yearFix;
+    const yearText = year < 0 ? `-${pad(-year, 4)}` : pad(year, 4);
+    return `${DAYS[getUTCDay.call(scratch)]} ${MONTHS[getUTCMonth.call(scratch)]} ${pad(getUTCDate.call(scratch))} ${yearText}`;
+  };
+  const timePart = (time: number): string => {
+    const offsetMinutes = Math.trunc(offsetAt(time) / MS_PER_MINUTE);
+    const sign = offsetMinutes < 0 ? '-' : '+';
+    const absMinutes = Math.abs(offsetMinutes);
+    const clock = `${pad(getUTCHours.call(scratch))}:${pad(getUTCMinutes.call(scratch))}:${pad(getUTCSeconds.call(scratch))}`;
+    return `${clock} GMT${sign}${pad(Math.floor(absMinutes / 60))}${pad(absMinutes % 60)} (${timeZoneName(time)})`;
+  };
 
-  // 1. Spoof Date.prototype.getTimezoneOffset
-  const originalGetTimezoneOffset = (isMainWindow && originals.dateGetTimezoneOffset) || targetDateProto.getTimezoneOffset;
-  const spoofedGetTimezoneOffset = {
-    getTimezoneOffset(this: any) {
-      if (typeof originalGetTimezoneOffset === 'function') {
-        originalGetTimezoneOffset.call(this);
-      }
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return getOffsetMinutes(utcTime);
-    }
-  }.getTimezoneOffset;
-
-  targetDateProto.getTimezoneOffset = makeNativeFunction(
-    spoofedGetTimezoneOffset,
-    originalGetTimezoneOffset,
-    'getTimezoneOffset'
+  // 1. Spoof Date.prototype.getTimezoneOffset (V8 返回向零取整的分钟数)
+  hook(
+    'getTimezoneOffset',
+    (_, time) => isNaN(time) ? NaN : Math.trunc(-offsetAt(time) / MS_PER_MINUTE) || 0,
+    (isMainWindow && originals.dateGetTimezoneOffset) || targetDateProto.getTimezoneOffset
   );
 
   // 2. Spoof Intl.DateTimeFormat
@@ -192,261 +248,195 @@ export function installTimezoneSpoof(
     );
   }
 
-  // 3. Spoof Date.prototype.toString / toTimeString / toDateString
-  const originalToString = (isMainWindow && originals.dateToString) || targetDateProto.toString;
-  const spoofedToString = {
-    toString(this: any) {
-      if (typeof originalToString === 'function') {
-        originalToString.call(this);
-      }
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) {
-        return 'Invalid Date';
-      }
-
-      const offset = getOffsetMinutes(utcTime);
-      const localTime = new OriginalDate(utcTime - offset * 60000);
-
-      const day = DAYS[localTime.getUTCDay()];
-      const month = MONTHS[localTime.getUTCMonth()];
-      const date = localTime.getUTCDate();
-      const year = localTime.getUTCFullYear();
-      const hours = String(localTime.getUTCHours()).padStart(2, '0');
-      const minutes = String(localTime.getUTCMinutes()).padStart(2, '0');
-      const seconds = String(localTime.getUTCSeconds()).padStart(2, '0');
-
-      const offsetStr = formatOffsetSuffix(offset);
-      const tzDisplayName = getTimezoneDisplayName(new OriginalDate(utcTime));
-
-      return `${day} ${month} ${String(date).padStart(2, '0')} ${year} ${hours}:${minutes}:${seconds} ${offsetStr} (${tzDisplayName})`;
-    }
-  }.toString;
-  targetDateProto.toString = makeNativeFunction(spoofedToString, originalToString, 'toString');
-
-  const originalToTimeString = (isMainWindow && originals.dateToTimeString) || targetDateProto.toTimeString;
-  const spoofedToTimeString = {
-    toTimeString(this: any) {
-      if (typeof originalToTimeString === 'function') {
-        originalToTimeString.call(this);
-      }
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) {
-        return 'Invalid Date';
-      }
-
-      const offset = getOffsetMinutes(utcTime);
-      const localTime = new OriginalDate(utcTime - offset * 60000);
-      const hours = String(localTime.getUTCHours()).padStart(2, '0');
-      const minutes = String(localTime.getUTCMinutes()).padStart(2, '0');
-      const seconds = String(localTime.getUTCSeconds()).padStart(2, '0');
-
-      const offsetStr = formatOffsetSuffix(offset);
-      const tzDisplayName = getTimezoneDisplayName(new OriginalDate(utcTime));
-
-      return `${hours}:${minutes}:${seconds} ${offsetStr} (${tzDisplayName})`;
-    }
-  }.toTimeString;
-  targetDateProto.toTimeString = makeNativeFunction(spoofedToTimeString, originalToTimeString, 'toTimeString');
-
-  const originalToDateString = targetDateProto.toDateString;
-  const spoofedToDateString = {
-    toDateString(this: any) {
-      if (typeof originalToDateString === 'function') {
-        originalToDateString.call(this);
-      }
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) {
-        return 'Invalid Date';
-      }
-
-      const offset = getOffsetMinutes(utcTime);
-      const localTime = new OriginalDate(utcTime - offset * 60000);
-      const day = DAYS[localTime.getUTCDay()];
-      const month = MONTHS[localTime.getUTCMonth()];
-      const date = localTime.getUTCDate();
-      const year = localTime.getUTCFullYear();
-
-      return `${day} ${month} ${String(date).padStart(2, '0')} ${year}`;
-    }
-  }.toDateString;
-  targetDateProto.toDateString = makeNativeFunction(spoofedToDateString, originalToDateString, 'toDateString');
+  // 3. Spoof Date.prototype.toString / toDateString / toTimeString
+  const dateToString = (time: number) => isNaN(time) ? 'Invalid Date' : `${datePart(loadLocal(time))} ${timePart(time)}`;
+  hook('toString', (_, time) => dateToString(time), (isMainWindow && originals.dateToString) || targetDateProto.toString);
+  hook('toDateString', (_, time) => isNaN(time) ? 'Invalid Date' : datePart(loadLocal(time)));
+  hook('toTimeString', (_, time) => {
+    if (isNaN(time)) return 'Invalid Date';
+    loadLocal(time);
+    return timePart(time);
+  }, (isMainWindow && originals.dateToTimeString) || targetDateProto.toTimeString);
 
   // 4. Spoof Locale Date/Time methods
   const originalToLocaleString = (isMainWindow && originals.dateToLocaleString) || targetDateProto.toLocaleString;
-  targetDateProto.toLocaleString = makeNativeFunction({
-    toLocaleString(this: any, locales?: any, options?: any) {
-      const effectiveLocales = locales !== undefined ? locales : targetLocale;
-      if (!options || !options.timeZone) {
-        options = { ...(options || {}), timeZone: targetTimezone };
+  if (typeof originalToLocaleString === 'function') {
+    targetDateProto.toLocaleString = makeNativeFunction({
+      toLocaleString(this: any, locales?: any, options?: any) {
+        const effectiveLocales = locales !== undefined ? locales : targetLocale;
+        if (!options || !options.timeZone) {
+          options = { ...(options || {}), timeZone: targetTimezone };
+        }
+        return originalToLocaleString.call(this, effectiveLocales, options);
       }
-      return originalToLocaleString.call(this, effectiveLocales, options);
-    }
-  }.toLocaleString, originalToLocaleString, 'toLocaleString');
+    }.toLocaleString, originalToLocaleString, 'toLocaleString');
+  }
 
   const originalToLocaleDateString = (isMainWindow && originals.dateToLocaleDateString) || targetDateProto.toLocaleDateString;
-  targetDateProto.toLocaleDateString = makeNativeFunction({
-    toLocaleDateString(this: any, locales?: any, options?: any) {
-      const effectiveLocales = locales !== undefined ? locales : targetLocale;
-      if (!options || !options.timeZone) {
-        options = { ...(options || {}), timeZone: targetTimezone };
+  if (typeof originalToLocaleDateString === 'function') {
+    targetDateProto.toLocaleDateString = makeNativeFunction({
+      toLocaleDateString(this: any, locales?: any, options?: any) {
+        const effectiveLocales = locales !== undefined ? locales : targetLocale;
+        if (!options || !options.timeZone) {
+          options = { ...(options || {}), timeZone: targetTimezone };
+        }
+        return originalToLocaleDateString.call(this, effectiveLocales, options);
       }
-      return originalToLocaleDateString.call(this, effectiveLocales, options);
-    }
-  }.toLocaleDateString, originalToLocaleDateString, 'toLocaleDateString');
+    }.toLocaleDateString, originalToLocaleDateString, 'toLocaleDateString');
+  }
 
   const originalToLocaleTimeString = (isMainWindow && originals.dateToLocaleTimeString) || targetDateProto.toLocaleTimeString;
-  targetDateProto.toLocaleTimeString = makeNativeFunction({
-    toLocaleTimeString(this: any, locales?: any, options?: any) {
-      const effectiveLocales = locales !== undefined ? locales : targetLocale;
-      if (!options || !options.timeZone) {
-        options = { ...(options || {}), timeZone: targetTimezone };
+  if (typeof originalToLocaleTimeString === 'function') {
+    targetDateProto.toLocaleTimeString = makeNativeFunction({
+      toLocaleTimeString(this: any, locales?: any, options?: any) {
+        const effectiveLocales = locales !== undefined ? locales : targetLocale;
+        if (!options || !options.timeZone) {
+          options = { ...(options || {}), timeZone: targetTimezone };
+        }
+        return originalToLocaleTimeString.call(this, effectiveLocales, options);
       }
-      return originalToLocaleTimeString.call(this, effectiveLocales, options);
+    }.toLocaleTimeString, originalToLocaleTimeString, 'toLocaleTimeString');
+  }
+
+  // 5. Spoof local-time getters
+  const localGetters: Record<string, (yearFix: number) => number> = {
+    getFullYear: yearFix => getUTCFullYear.call(scratch) + yearFix,
+    getYear: yearFix => getUTCFullYear.call(scratch) + yearFix - 1900,
+    getMonth: () => getUTCMonth.call(scratch),
+    getDate: () => getUTCDate.call(scratch),
+    getDay: () => getUTCDay.call(scratch),
+    getHours: () => getUTCHours.call(scratch),
+    getMinutes: () => getUTCMinutes.call(scratch),
+    getSeconds: () => getUTCSeconds.call(scratch),
+    getMilliseconds: () => getUTCMilliseconds.call(scratch)
+  };
+  for (const name of Object.keys(localGetters)) {
+    const read = localGetters[name];
+    hook(name, (_, time) => isNaN(time) ? NaN : read(loadLocal(time)));
+  }
+
+  // 6. Spoof local-time setters：在本地时间上执行对应的原生 UTC setter，再换算回 UTC。
+  // 参数转换、进位与无效日期都由原生 setter 处理
+  const localSetters: Record<string, Function> = {
+    setFullYear: targetDateProto.setUTCFullYear,
+    setMonth: targetDateProto.setUTCMonth,
+    setDate: targetDateProto.setUTCDate,
+    setHours: targetDateProto.setUTCHours,
+    setMinutes: targetDateProto.setUTCMinutes,
+    setSeconds: targetDateProto.setUTCSeconds,
+    setMilliseconds: targetDateProto.setUTCMilliseconds
+  };
+  for (const name of Object.keys(localSetters)) {
+    const utcSetter = localSetters[name];
+    if (typeof utcSetter !== 'function') continue;
+    hook(name, (date, time, args) => {
+      const local = isNaN(time) ? NaN : time + offsetAt(time);
+      const cycles = localCycles(local);
+      const updated = utcSetter.apply(new NativeDate(local + cycles * CYCLE_MS), args);
+      // setFullYear 直接给定年份，不需要移回
+      return setTime.call(date, toUtc(name === 'setFullYear' ? updated : updated - cycles * CYCLE_MS));
+    });
+  }
+
+  // Annex B setYear：0–99 视为 1900–1999 年，无效日期从 +0 开始
+  const setUTCFullYear = targetDateProto.setUTCFullYear;
+  hook('setYear', (date, time, args) => {
+    const year = +args[0];
+    if (isNaN(year)) return setTime.call(date, NaN);
+    const integer = Math.trunc(year);
+    const local = isNaN(time) ? 0 : time + offsetAt(time);
+    const base = new NativeDate(local + localCycles(local) * CYCLE_MS);
+    return setTime.call(date, toUtc(setUTCFullYear.call(base, integer >= 0 && integer <= 99 ? 1900 + integer : integer)));
+  });
+
+  // new Date(y, m, ...)：参数按原生顺序各转换一次后按本地时间合成；
+  // 本地时间略超出 TimeClip 范围时（换算成 UTC 后可能仍有效）平移 400 年再算
+  const localFromFields = (args: any[]): number => {
+    const fields = args.slice(0, 7).map(arg => +arg);
+    const local = dateUTC(...fields);
+    const cycles = fields[0] > 200000 ? -1 : fields[0] < -200000 ? 1 : 0;
+    if (!isNaN(local) || !cycles) return local;
+    fields[0] += cycles * 400;
+    return dateUTC(...fields) - cycles * CYCLE_MS;
+  };
+
+  // Date.parse：自带时区的字符串保持原生结果。其余是本地时间，原生解析器按真实时区理解，
+  // 改为追加时区取出墙上时间，再按目标时区换算，结果与真实时区无关
+  const parseDateString = (value: any): number => {
+    const text = `${value}`;
+    const time = nativeParse(text);
+    const body = localDateBody(text);
+    if (body === null) return time;
+    // 旧式格式追加 " GMT±hhmm"，ISO 日期时间追加 "±hh:mm"；
+    // 接近可表示范围两端时，墙上时间按 UTC 解析会越界，借 ±14 小时的偏移取回
+    for (const hours of [0, 14, -14]) {
+      const zone = `${hours < 0 ? '-' : '+'}${pad(Math.abs(hours))}`;
+      for (const suffix of [` GMT${zone}00`, `${zone}:00`]) {
+        const wall = nativeParse(body + suffix) + hours * 60 * MS_PER_MINUTE;
+        if (isNaN(wall)) continue;
+        // 后缀里的数字可能让非法字符串变得可解析：原生无效时，只有接近范围两端
+        // （是否越界取决于时区）的本地时间才继续换算
+        if (isNaN(time) && Math.abs(wall) < MAX_TIME - MS_PER_DAY) return NaN;
+        return timeClip(toUtc(wall));
+      }
     }
-  }.toLocaleTimeString, originalToLocaleTimeString, 'toLocaleTimeString');
+    // 取不出墙上时间时不退回原生结果，它按真实时区解析
+    return NaN;
+  };
 
-  // 5. Spoof Date getters to reflect dynamic target offset
-  const originalGetFullYear = targetDateProto.getFullYear;
-  targetDateProto.getFullYear = makeNativeFunction({
-    getFullYear(this: any) {
-      if (typeof originalGetFullYear === 'function') originalGetFullYear.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCFullYear();
+  const isPrimitive = (value: any) => value === null || (typeof value !== 'object' && typeof value !== 'function');
+  const isDate = (value: any) => {
+    try {
+      getTime.call(value);
+      return true;
+    } catch {
+      return false;
     }
-  }.getFullYear, originalGetFullYear, 'getFullYear');
-
-  const originalGetMonth = targetDateProto.getMonth;
-  targetDateProto.getMonth = makeNativeFunction({
-    getMonth(this: any) {
-      if (typeof originalGetMonth === 'function') originalGetMonth.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCMonth();
+  };
+  // new Date(value) 对对象做 ToPrimitive：先 @@toPrimitive，否则依次 valueOf、toString。
+  // 不可调用的 @@toPrimitive 原样交给原生构造器，由它抛出同样的错误
+  const toPrimitive = (value: any): any => {
+    const exotic = value[Symbol.toPrimitive];
+    if (exotic !== undefined && exotic !== null) {
+      if (typeof exotic !== 'function') return value;
+      const result = exotic.call(value, 'default');
+      if (isPrimitive(result)) return result;
+    } else {
+      for (const key of ['valueOf', 'toString']) {
+        const method = value[key];
+        if (typeof method !== 'function') continue;
+        const result = method.call(value);
+        if (isPrimitive(result)) return result;
+      }
     }
-  }.getMonth, originalGetMonth, 'getMonth');
+    throw new (targetWindow.TypeError || TypeError)('Cannot convert object to primitive value');
+  };
 
-  const originalGetDate = targetDateProto.getDate;
-  targetDateProto.getDate = makeNativeFunction({
-    getDate(this: any) {
-      if (typeof originalGetDate === 'function') originalGetDate.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCDate();
-    }
-  }.getDate, originalGetDate, 'getDate');
-
-  const originalGetDay = targetDateProto.getDay;
-  targetDateProto.getDay = makeNativeFunction({
-    getDay(this: any) {
-      if (typeof originalGetDay === 'function') originalGetDay.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCDay();
-    }
-  }.getDay, originalGetDay, 'getDay');
-
-  const originalGetHours = targetDateProto.getHours;
-  targetDateProto.getHours = makeNativeFunction({
-    getHours(this: any) {
-      if (typeof originalGetHours === 'function') originalGetHours.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCHours();
-    }
-  }.getHours, originalGetHours, 'getHours');
-
-  const originalGetMinutes = targetDateProto.getMinutes;
-  targetDateProto.getMinutes = makeNativeFunction({
-    getMinutes(this: any) {
-      if (typeof originalGetMinutes === 'function') originalGetMinutes.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCMinutes();
-    }
-  }.getMinutes, originalGetMinutes, 'getMinutes');
-
-  const originalGetSeconds = targetDateProto.getSeconds;
-  targetDateProto.getSeconds = makeNativeFunction({
-    getSeconds(this: any) {
-      if (typeof originalGetSeconds === 'function') originalGetSeconds.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCSeconds();
-    }
-  }.getSeconds, originalGetSeconds, 'getSeconds');
-
-  const originalGetMilliseconds = targetDateProto.getMilliseconds;
-  targetDateProto.getMilliseconds = makeNativeFunction({
-    getMilliseconds(this: any) {
-      if (typeof originalGetMilliseconds === 'function') originalGetMilliseconds.call(this);
-      const utcTime = this.getTime();
-      if (Number.isNaN(utcTime)) return NaN;
-      return new OriginalDate(utcTime - getOffsetMinutes(utcTime) * 60000).getUTCMilliseconds();
-    }
-  }.getMilliseconds, originalGetMilliseconds, 'getMilliseconds');
-
-  // 6. Wrap Date constructor and Date.parse so local Date(y, m, ...) and local strings align with spoofed timezone
-  if (typeof OriginalDate === 'function' && typeof OriginalDate.UTC === 'function' && !isSpoofedFunction(OriginalDate)) {
-    const parseLocalAdjustedMs = (str: string): number | null => {
-      const parsed = new OriginalDate(str);
-      const parsedMs = parsed.getTime();
-      if (Number.isNaN(parsedMs)) return null;
-      const hostOffset = typeof originalGetTimezoneOffset === 'function'
-        ? originalGetTimezoneOffset.call(parsed)
-        : 0;
-      const wallUtcMs = parsedMs - hostOffset * 60000;
-      return wallTimeToUtcMs(wallUtcMs);
-    };
-
-    const proxiedDate: any = new Proxy(OriginalDate, {
-      apply() {
-        return new OriginalDate().toString();
-      },
+  // 7. Spoof the Date constructor and Date.parse
+  // 直接代理原生 Date，只拦截调用与构造：静态属性、属性描述符与原型链都保持原生
+  if (typeof NativeDate === 'function' && typeof dateUTC === 'function' && !isSpoofedFunction(NativeDate)) {
+    const SpoofedDate = new Proxy(NativeDate, {
+      // 作为函数调用时忽略参数，返回当前时间的字符串
+      apply: () => dateToString(dateNow()),
       construct(target, args, newTarget) {
-        const effectiveNewTarget = newTarget === proxiedDate ? target : newTarget;
-        if (args.length >= 2) {
-          const utcGuess = OriginalDate.UTC(
-            args[0],
-            args[1],
-            args.length > 2 ? args[2] : 1,
-            args.length > 3 ? args[3] : 0,
-            args.length > 4 ? args[4] : 0,
-            args.length > 5 ? args[5] : 0,
-            args.length > 6 ? args[6] : 0
-          );
-          if (Number.isNaN(utcGuess)) {
-            return Reflect.construct(target, [NaN], effectiveNewTarget);
-          }
-          return Reflect.construct(target, [wallTimeToUtcMs(utcGuess)], effectiveNewTarget);
-        }
-        if (args.length === 1 && typeof args[0] === 'string' && isLocalDateTimeString(args[0])) {
-          const adjusted = parseLocalAdjustedMs(args[0]);
-          if (adjusted !== null) {
-            return Reflect.construct(target, [adjusted], effectiveNewTarget);
-          }
-        }
-        return Reflect.construct(target, args, effectiveNewTarget);
+        if (args.length >= 2) return Reflect.construct(target, [toUtc(localFromFields(args))], newTarget);
+        if (args.length === 0) return Reflect.construct(target, args, newTarget);
+        let value = args[0];
+        if (!isPrimitive(value) && !isDate(value)) value = toPrimitive(value);
+        return Reflect.construct(target, [typeof value === 'string' ? parseDateString(value) : value], newTarget);
       }
     });
-
-    if (typeof OriginalDate.parse === 'function') {
-      const originalParse = OriginalDate.parse;
-      OriginalDate.parse = makeNativeFunction({
-        parse(str: any) {
-          if (typeof str === 'string' && isLocalDateTimeString(str)) {
-            const adjusted = parseLocalAdjustedMs(str);
-            if (adjusted !== null) return adjusted;
-          }
-          return originalParse.call(OriginalDate, str);
-        }
-      }.parse, originalParse, 'parse');
-    }
-
-    markAsSpoofed(proxiedDate);
+    markAsSpoofed(SpoofedDate);
     try {
-      targetDateProto.constructor = proxiedDate;
+      targetDateProto.constructor = SpoofedDate;
     } catch {}
-    targetWindow.Date = proxiedDate;
+    if (typeof nativeParse === 'function') {
+      NativeDate.parse = makeNativeFunction({
+        parse(string: any) {
+          return parseDateString(string);
+        }
+      }.parse, nativeParse, 'parse');
+    }
+    targetWindow.Date = SpoofedDate;
   }
 }
