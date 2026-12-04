@@ -400,7 +400,7 @@ test('WebRTC network evaluation detects and blocks Chinese ISP IPv6 leaks', () =
   assert.match(webrtcCheck.riskDescription, /中国大陆运营商 IPv6/);
 });
 
-test('Intl deep multi-dimension scan catches Chinese format indicators', () => {
+test('Intl deep multi-dimension scan catches Chinese Intl locales', () => {
   const { load } = createModuleLoader();
   const { evaluateChineseRisk } = load('../src/leak-test/claude-detector');
 
@@ -436,6 +436,87 @@ test('Intl deep multi-dimension scan catches Chinese format indicators', () => {
   assert.ok(intlCheck, 'Intl check must be present');
   assert.equal(intlCheck.status, 'fail');
   assert.ok(audit.result.totalRiskPoints > 0, 'Risk points must be added for Chinese Intl leakage');
+});
+
+// 模拟浏览器的真实默认区域：不传 locale 时，Intl 服务与 Date 本地化方法都使用 defaultLocale
+function createLocaleRealm(defaultLocale) {
+  const realm = vm.runInNewContext(`(() => {
+    const locale = ${JSON.stringify(defaultLocale)};
+    const Intl = {};
+    for (const name of ['DateTimeFormat', 'RelativeTimeFormat', 'ListFormat', 'Collator', 'NumberFormat', 'PluralRules']) {
+      Intl[name] = class extends globalThis.Intl[name] {
+        constructor(locales = locale, options) { super(locales, options); }
+      };
+    }
+    for (const name of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+      const original = Date.prototype[name];
+      Date.prototype[name] = function (locales = locale, options) { return original.call(this, locales, options); };
+    }
+    return { Date, Intl };
+  })()`);
+  class Navigator {}
+  return { ...realm, Navigator, navigator: new Navigator() };
+}
+
+// 真实环境为 zh-CN 的浏览器，装上内置日本预设的时区与语言伪装
+function createJapanProtectedWindow(load) {
+  const { installTimezoneSpoof } = load('../src/injected/timezone');
+  const { installLanguageSpoof } = load('../src/injected/language');
+  const win = createLocaleRealm('zh-CN');
+  const language = {
+    enabled: true,
+    language: 'ja-JP',
+    languages: ['ja-JP', 'ja', 'en-US', 'en'],
+    acceptLanguage: 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7'
+  };
+  installTimezoneSpoof({ enabled: true, timezone: 'Asia/Tokyo', offsetMinutes: -540 }, win, language.language);
+  installLanguageSpoof(language, win);
+  return win;
+}
+
+test('Intl scan does not flag Japanese output that uses kanji (issue #12)', () => {
+  const { load } = createModuleLoader();
+  const { evaluateChineseRisk } = load('../src/leak-test/claude-detector');
+
+  const audit = evaluateChineseRisk(createJapanProtectedWindow(load));
+  const intlCheck = audit.checks.find(c => c.id === 'claude-intl');
+
+  assert.equal(intlCheck.status, 'pass', intlCheck.actualValue);
+  assert.match(intlCheck.actualValue, /ja-JP/);
+  assert.equal(audit.result.intlLocaleLeaked, false);
+  assert.equal(audit.result.intlFormatLeaked, false);
+  assert.equal(audit.result.totalRiskPoints, 0);
+});
+
+test('Intl scan flags Intl services and Date methods that still expose the real locale', () => {
+  const { load } = createModuleLoader();
+  const { evaluateChineseRisk } = load('../src/leak-test/claude-detector');
+  const intlCheckOf = win => evaluateChineseRisk(win).checks.find(c => c.id === 'claude-intl');
+
+  const unprotectedCheck = intlCheckOf(createLocaleRealm('zh-CN'));
+  assert.equal(unprotectedCheck.status, 'fail');
+  assert.match(unprotectedCheck.actualValue, /DateTimeFormat=zh-CN/);
+
+  const serviceLeak = createJapanProtectedWindow(load);
+  serviceLeak.Intl.RelativeTimeFormat = createLocaleRealm('zh-CN').Intl.RelativeTimeFormat;
+  const serviceCheck = intlCheckOf(serviceLeak);
+  assert.equal(serviceCheck.status, 'fail');
+  assert.match(serviceCheck.actualValue, /RelativeTimeFormat=zh-CN/);
+
+  // 真实时区与目标时区不同，未接管的方法连同真实时区一起暴露
+  const previousTZ = process.env.TZ;
+  process.env.TZ = 'Asia/Shanghai';
+  try {
+    const dateLeak = createJapanProtectedWindow(load);
+    dateLeak.Date.prototype.toLocaleTimeString = createLocaleRealm('zh-CN').Date.prototype.toLocaleTimeString;
+    const dateCheck = intlCheckOf(dateLeak);
+    assert.equal(dateCheck.status, 'fail');
+    assert.match(dateCheck.actualValue, /toLocaleTimeString/);
+    assert.doesNotMatch(dateCheck.actualValue, /toLocaleDateString/);
+  } finally {
+    if (previousTZ === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTZ;
+  }
 });
 
 test('WebRTC createOffer and createAnswer support both Promise and legacy callback styles', async () => {
