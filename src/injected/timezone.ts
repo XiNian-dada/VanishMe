@@ -316,7 +316,7 @@ export function installTimezoneSpoof(
   }
 
   // 6. Spoof local-time setters：在本地时间上执行对应的原生 UTC setter，再换算回 UTC。
-  // 参数转换、进位与无效日期都由原生 setter 处理
+  // 与 V8 原生顺序一致：校验 receiver 后先转换第 1 个参数再读取当前时间值，保留 valueOf() 对自身日期的修改
   const localSetters: Record<string, Function> = {
     setFullYear: targetDateProto.setUTCFullYear,
     setMonth: targetDateProto.setUTCMonth,
@@ -329,22 +329,28 @@ export function installTimezoneSpoof(
   for (const name of Object.keys(localSetters)) {
     const utcSetter = localSetters[name];
     if (typeof utcSetter !== 'function') continue;
-    hook(name, (date, time, args) => {
-      const local = isNaN(time) ? NaN : time + offsetAt(time);
+    hook(name, (date, _time, args) => {
+      const coerced = args.slice(0, utcSetter.length);
+      if (coerced.length > 0) {
+        coerced[0] = +coerced[0];
+      }
+      const currentTime = getTime.call(date);
+      const local = isNaN(currentTime) ? NaN : currentTime + offsetAt(currentTime);
       const cycles = localCycles(local);
-      const updated = utcSetter.apply(new NativeDate(local + cycles * CYCLE_MS), args);
+      const updated = utcSetter.apply(new NativeDate(local + cycles * CYCLE_MS), coerced);
       // setFullYear 直接给定年份，不需要移回
       return setTime.call(date, toUtc(name === 'setFullYear' ? updated : updated - cycles * CYCLE_MS));
     });
   }
 
-  // Annex B setYear：0–99 视为 1900–1999 年，无效日期从 +0 开始
+  // Annex B setYear：0–99 视为 1900–1999 年，无效日期从 +0 开始；先转换参数再读当前时间值
   const setUTCFullYear = targetDateProto.setUTCFullYear;
-  hook('setYear', (date, time, args) => {
+  hook('setYear', (date, _time, args) => {
     const year = +args[0];
+    const currentTime = getTime.call(date);
     if (isNaN(year)) return setTime.call(date, NaN);
     const integer = Math.trunc(year);
-    const local = isNaN(time) ? 0 : time + offsetAt(time);
+    const local = isNaN(currentTime) ? 0 : currentTime + offsetAt(currentTime);
     const base = new NativeDate(local + localCycles(local) * CYCLE_MS);
     return setTime.call(date, toUtc(setUTCFullYear.call(base, integer >= 0 && integer <= 99 ? 1900 + integer : integer)));
   });

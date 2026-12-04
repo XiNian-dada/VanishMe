@@ -164,6 +164,77 @@ test('setter arguments are converted once and in order, as natively', () => {
   }
 });
 
+test('setter mutations made during argument coercion match native Date ordering', () => {
+  const probe = D => {
+    const out = [];
+    const singleArgCases = [
+      ['setFullYear', 2025],
+      ['setMonth', 3],
+      ['setDate', 1],
+      ['setHours', 5],
+      ['setMinutes', 10],
+      ['setSeconds', 15],
+      ['setMilliseconds', 20],
+      ['setYear', 2025]
+    ];
+
+    // arg0.valueOf() 修改当前 Date（包含跨夏令时、NaN -> 有效、有效 -> NaN）
+    for (const [initial, mutated] of [
+      [Date.UTC(2026, 0, 15, 12, 34, 56, 789), Date.UTC(2026, 6, 15, 12, 34, 56, 789)],
+      [NaN, Date.UTC(2026, 6, 15, 12, 34, 56, 789)],
+      [Date.UTC(2026, 0, 15, 12, 34, 56, 789), NaN]
+    ]) {
+      for (const [method, val] of singleArgCases) {
+        const d = new D(initial);
+        const ret = d[method]({
+          valueOf() {
+            d.setTime(mutated);
+            return val;
+          }
+        });
+        out.push([method, initial, mutated, ret, d.getTime()]);
+      }
+    }
+
+    // 后续参数 (arg1) 修改当前 Date 时，基准仍取 arg0 之后的值；但若抛错则保留修改
+    for (const [method, arg0, arg1] of [
+      ['setFullYear', 2025, 3],
+      ['setMonth', 3, 10],
+      ['setHours', 5, 30],
+      ['setMinutes', 10, 45],
+      ['setSeconds', 15, 50]
+    ]) {
+      const d = new D(Date.UTC(2026, 0, 15, 12, 34, 56, 789));
+      const ret = d[method](arg0, {
+        valueOf() {
+          d.setTime(Date.UTC(2026, 6, 15, 12, 34, 56, 789));
+          return arg1;
+        }
+      });
+      out.push(['arg1-mutate', method, ret, d.getTime()]);
+
+      const dErr = new D(Date.UTC(2026, 0, 15, 12, 34, 56, 789));
+      let threw = false;
+      try {
+        dErr[method](arg0, {
+          valueOf() {
+            dErr.setTime(Date.UTC(2026, 6, 15, 12, 34, 56, 789));
+            throw new Error('boom');
+          }
+        });
+      } catch {
+        threw = true;
+      }
+      out.push(['arg1-throw', method, threw, dErr.getTime()]);
+    }
+    return out;
+  };
+
+  for (const zone of ['UTC', 'America/Los_Angeles', 'Asia/Tokyo']) {
+    assertMatchesNative(zone, probe);
+  }
+});
+
 test('DST is derived from the zone, not from the static offset in the preset (issue #13)', () => {
   // 预设里的 offsetMinutes = 420 只对夏令时成立
   const { Date: SpoofedDate } = inTimeZone('Asia/Shanghai', () => spoofedWindow('America/Los_Angeles', 420));
@@ -191,6 +262,7 @@ test('an invalid zone name falls back to the configured fixed offset', () => {
 test('hooked Date methods keep native names, lengths and receiver checks', () => {
   const win = spoofedWindow('America/Los_Angeles');
   const SpoofedDate = win.Date;
+  const crossToString = vm.runInNewContext('Function.prototype.toString');
   const names = [
     'getFullYear', 'getYear', 'getMonth', 'getDate', 'getDay', 'getHours', 'getMinutes', 'getSeconds',
     'getMilliseconds', 'getTimezoneOffset', 'toString', 'toDateString', 'toTimeString',
@@ -209,6 +281,7 @@ test('hooked Date methods keep native names, lengths and receiver checks', () =>
     assert.equal(method.name, name);
     assert.equal(method.length, Date.prototype[name].length, `${name}.length`);
     assert.equal('prototype' in method, false, `${name} must not have .prototype`);
+    assert.equal(/\{\s*\[native code\]\s*\}\s*$/.test(crossToString.call(method)), true, `${name} cross-realm toString`);
     // 接收者在同一 realm 中创建，错误信息才与原生一致
     assert.throws(() => method.call(new win.Object()), { name: 'TypeError', message: nativeMessage });
   }
