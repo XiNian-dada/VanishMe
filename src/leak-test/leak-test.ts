@@ -1,12 +1,48 @@
 import './leak-test.css';
 import type { CheckItem, EnvironmentSnapshot } from './types';
 import type { PrivacyConfig } from '../shared/types';
-import { getConfig } from '../shared/storage';
+import { getConfig, toInjectedConfig } from '../shared/storage';
+import { deriveSiteSeed } from '../shared/domain-matcher';
 
 import { evaluateChineseRisk, scanChineseFonts } from './claude-detector';
 import { fetchPublicIpInfo, testWebRTCLeak, evaluateNetworkRisks } from './network';
 import { auditBrowserFingerprint } from './fingerprint';
 import { auditAntiDetection } from './anti-detection-audit';
+
+function captureCanvasHash(): string | undefined {
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 240;
+    canvas.height = 60;
+    const context = canvas.getContext('2d');
+    if (!context) return undefined;
+    const gradient = context.createLinearGradient(0, 0, 240, 60);
+    gradient.addColorStop(0, '#ff6b6b');
+    gradient.addColorStop(0.5, '#4ecdc4');
+    gradient.addColorStop(1, '#45b7d1');
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, 240, 60);
+    context.beginPath();
+    context.arc(40, 30, 22, 0, Math.PI * 2, true);
+    context.closePath();
+    context.fillStyle = 'rgba(255, 255, 255, 0.4)';
+    context.fill();
+    context.textBaseline = 'top';
+    context.font = '14px Arial, sans-serif';
+    context.fillStyle = '#0f2027';
+    context.fillText('VanishMe BrowserScan 🛡️', 12, 10);
+    context.font = '13px monospace';
+    context.fillStyle = '#2c3e50';
+    context.fillText('C# ~!@#$%^&*()_+', 12, 32);
+    const dataUrl = canvas.toDataURL();
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < dataUrl.length; index++) {
+      hash ^= dataUrl.charCodeAt(index);
+      hash += (hash << 1) + (hash << 4) + (hash << 7) + (hash << 8) + (hash << 24);
+    }
+    return (hash >>> 0).toString(16).padStart(8, '0');
+  } catch { return undefined; }
+}
 
 // 保存未伪装前的真实底层原生快照
 let nativeSnapshot: EnvironmentSnapshot | null = null;
@@ -40,7 +76,10 @@ function captureNativeSnapshot(): EnvironmentSnapshot {
       platform: existing.platform,
       userAgent: existing.userAgent,
       chineseFontsCount: fontScan.detected.length,
-      geolocationAvailable: existing.geolocationAvailable
+      geolocationAvailable: existing.geolocationAvailable,
+      hardwareConcurrency: existing.hardwareConcurrency || navigator.hardwareConcurrency || 'N/A',
+      deviceMemory: existing.deviceMemory || (navigator as any).deviceMemory || 'N/A',
+      canvasHash: existing.canvasHash || captureCanvasHash()
     };
   }
 
@@ -59,7 +98,10 @@ function captureNativeSnapshot(): EnvironmentSnapshot {
     platform: navigator.platform || 'N/A',
     userAgent: navigator.userAgent || 'N/A',
     chineseFontsCount: fontScan.detected.length,
-    geolocationAvailable: Boolean(navigator.geolocation)
+    geolocationAvailable: Boolean(navigator.geolocation),
+    hardwareConcurrency: navigator.hardwareConcurrency || 'N/A',
+    deviceMemory: (navigator as any).deviceMemory || 'N/A',
+    canvasHash: captureCanvasHash()
   };
 }
 
@@ -93,7 +135,7 @@ async function runFullAudit() {
       : undefined;
 
     const claudeAudit = evaluateChineseRisk(window, ipInfo, spoofedGeoCoords);
-    const fpAudit = await auditBrowserFingerprint(window);
+    const fpAudit = await auditBrowserFingerprint(window, nativeSnapshot);
     const antiDetectAudit = await auditAntiDetection(window);
     const netChecks = evaluateNetworkRisks(ipInfo, webrtcResult, window, spoofedGeoCoords);
 
@@ -155,7 +197,10 @@ function applyVanishMeProtection(config: PrivacyConfig) {
     timezone: config.timezone,
     language: config.language,
     canvas: config.canvas,
-    webrtc: config.webrtc
+    webrtc: config.webrtc,
+    fingerprint: config.globalEnabled && config.fingerprint.enabled
+      ? { ...toInjectedConfig('leak-test.vanishme.local', config).fingerprint, siteSeed: deriveSiteSeed(config.fingerprint.seed, 'leak-test.vanishme.local') }
+      : undefined
   };
 
   try {

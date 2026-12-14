@@ -208,7 +208,8 @@ export async function getAudioFingerprint(): Promise<string> {
  * 完整收集浏览器指纹信息并输出审计结果
  */
 export async function auditBrowserFingerprint(
-  targetWin: Window = window
+  targetWin: Window = window,
+  nativeSnap?: import('./types').EnvironmentSnapshot | null
 ): Promise<{
   fingerprint: FingerprintResult;
   checks: CheckItem[];
@@ -218,12 +219,13 @@ export async function auditBrowserFingerprint(
 
   // 1. Canvas 指纹
   const canvasRes = getCanvasFingerprint();
+  const virtualIsolated = Boolean(nativeSnap?.canvasHash && canvasRes.hash !== nativeSnap.canvasHash && canvasRes.noiseStatus === 'stable');
   checks.push({
     id: 'fp-canvas',
     name: 'Canvas 2D 绘图指纹哈希',
     category: 'fingerprint',
-    status: canvasRes.noiseStatus === 'spoofed_noise' ? 'pass' : 'info',
-    actualValue: `哈希: ${canvasRes.hash} (${canvasRes.noiseStatus === 'spoofed_noise' ? '已注入动态噪点' : '固定特征码'})`,
+    status: canvasRes.noiseStatus === 'spoofed_noise' ? 'warn' : virtualIsolated ? 'pass' : 'info',
+    actualValue: virtualIsolated ? '站点级确定性虚拟指纹已生效 (同站重绘稳定，无动态噪点破绽)' : `哈希: ${canvasRes.hash} (${canvasRes.noiseStatus === 'spoofed_noise' ? '检测到非确定性随机噪点' : '固定特征码'})`,
     expectedValue: '独立随机噪点或干净特征',
     riskDescription: 'Canvas 被用于生成跨站跟踪唯一设备标识码'
   });
@@ -350,6 +352,7 @@ export async function auditBrowserFingerprint(
   });
 
   const fingerprint: FingerprintResult = {
+    virtualIsolated,
     canvasHash: canvasRes.hash,
     canvasNoise: canvasRes.noiseStatus,
     webglVendor: webglRes.vendor,

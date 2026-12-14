@@ -11,6 +11,7 @@ import { setupCanvasSpoofing } from './canvas-spoofing';
 import { installSpeechSpoof } from './speech';
 import { installWebRTCSpoof } from './webrtc';
 import { installWorkerSpoof } from './worker';
+import { installFingerprintSpoof } from './fingerprint';
 
 (function() {
   // 用户脚本同步传入的配置，读取后立即删除，页面脚本运行前不留痕迹。
@@ -64,6 +65,7 @@ import { installWorkerSpoof } from './worker';
       if (config.webrtc && config.webrtc.enabled) {
         installWebRTCSpoof(config.webrtc, targetWin);
       }
+      if (config.fingerprint && config.fingerprint.enabled) installFingerprintSpoof(config.fingerprint, targetWin);
     } catch (e) {
       log('Failed to apply config to sub-window:', e);
     }

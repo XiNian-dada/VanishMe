@@ -51,6 +51,7 @@ export interface WebRTCLeakResult {
 }
 
 export interface FingerprintResult {
+  virtualIsolated?: boolean;
   canvasHash: string;
   canvasNoise: 'stable' | 'spoofed_noise' | 'unsupported';
   webglVendor: string;
@@ -105,6 +106,9 @@ export interface AntiDetectAuditResult {
 }
 
 export interface EnvironmentSnapshot {
+  hardwareConcurrency?: number | string;
+  deviceMemory?: number | string;
+  canvasHash?: string;
   timezone: string;
   timezoneOffset: number;
   dateString: string;
