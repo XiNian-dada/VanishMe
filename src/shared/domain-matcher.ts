@@ -19,6 +19,23 @@ export function normalizeDomainList(patterns: string[]): string[] {
   return [...new Set(patterns.map(normalizeDomain).filter(Boolean))];
 }
 
+export function getSiteKey(hostname: string): string {
+  const normalized = normalizeDomain(hostname.includes(':') && !hostname.startsWith('[') ? `[${hostname}]` : hostname);
+  if (normalized === 'localhost' || normalized.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(normalized)) return normalized;
+  const labels = normalized.split('.');
+  const suffixes = new Set(['co.uk', 'org.uk', 'ac.uk', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'co.jp', 'ne.jp', 'or.jp', 'com.hk', 'com.tw', 'com.sg', 'com.au', 'co.kr', 'com.br']);
+  return labels.slice(suffixes.has(labels.slice(-2).join('.')) ? -3 : -2).join('.');
+}
+
+export function deriveSiteSeed(masterSeed: string, hostname: string): number {
+  const input = `${masterSeed || 'vm-seed-default-v1'}:${getSiteKey(hostname || 'local')}`;
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < input.length; index++) hash = Math.imul(hash ^ input.charCodeAt(index), 0x01000193);
+  hash = Math.imul(hash ^ (hash >>> 16), 0x85ebca6b);
+  hash = Math.imul(hash ^ (hash >>> 13), 0xc2b2ae35);
+  return ((hash ^ (hash >>> 16)) >>> 0) || 0x9e3779b9;
+}
+
 /** 页面和 DNR 共用同一域名正则；*.domain 同时包含主域名。 */
 export function domainPatternSource(pattern: string): string {
   const normalized = normalizeDomain(pattern);

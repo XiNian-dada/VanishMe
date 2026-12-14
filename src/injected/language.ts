@@ -57,63 +57,23 @@ export function installLanguageSpoof(config: LanguageConfig, targetWindow: any =
     });
   }
 
-  // 4. Spoof Intl.Collator
-  if (targetWindow.Intl && targetWindow.Intl.Collator) {
-    const OriginalCollator = targetWindow.Intl.Collator;
+  for (const name of ['Collator', 'NumberFormat', 'PluralRules', 'RelativeTimeFormat', 'ListFormat']) {
+    const Original = targetWindow.Intl?.[name];
+    if (!Original) continue;
     try {
-      const CollatorWrapper: any = function Collator(locales?: string | string[], options?: Intl.CollatorOptions) {
+      const Wrapper: any = function(this: any, locales?: string | string[], options?: any) {
         const effectiveLocales = locales !== undefined ? locales : config.languages;
         if (new.target) {
-          return Reflect.construct(OriginalCollator, [effectiveLocales, options], new.target);
+          return Reflect.construct(Original, [effectiveLocales, options], new.target);
         }
-        return new OriginalCollator(effectiveLocales, options);
+        return new Original(effectiveLocales, options);
       };
-      CollatorWrapper.prototype = OriginalCollator.prototype;
-      CollatorWrapper.supportedLocalesOf = OriginalCollator.supportedLocalesOf;
-      Object.setPrototypeOf(CollatorWrapper, OriginalCollator);
-      targetWindow.Intl.Collator = makeNativeFunction(CollatorWrapper, OriginalCollator, 'Collator');
+      Wrapper.prototype = Original.prototype;
+      Wrapper.supportedLocalesOf = Original.supportedLocalesOf;
+      Object.setPrototypeOf(Wrapper, Original);
+      targetWindow.Intl[name] = makeNativeFunction(Wrapper, Original, name);
     } catch (error) {
-      console.warn('Failed to spoof Intl.Collator:', error);
-    }
-  }
-
-  // 5. Spoof Intl.NumberFormat
-  if (targetWindow.Intl && targetWindow.Intl.NumberFormat) {
-    const OriginalNumberFormat = targetWindow.Intl.NumberFormat;
-    try {
-      const NumberFormatWrapper: any = function NumberFormat(locales?: string | string[], options?: Intl.NumberFormatOptions) {
-        const effectiveLocales = locales !== undefined ? locales : config.languages;
-        if (new.target) {
-          return Reflect.construct(OriginalNumberFormat, [effectiveLocales, options], new.target);
-        }
-        return new OriginalNumberFormat(effectiveLocales, options);
-      };
-      NumberFormatWrapper.prototype = OriginalNumberFormat.prototype;
-      NumberFormatWrapper.supportedLocalesOf = OriginalNumberFormat.supportedLocalesOf;
-      Object.setPrototypeOf(NumberFormatWrapper, OriginalNumberFormat);
-      targetWindow.Intl.NumberFormat = makeNativeFunction(NumberFormatWrapper, OriginalNumberFormat, 'NumberFormat');
-    } catch (error) {
-      console.warn('Failed to spoof Intl.NumberFormat:', error);
-    }
-  }
-
-  // 6. Spoof Intl.PluralRules
-  if (targetWindow.Intl && targetWindow.Intl.PluralRules) {
-    const OriginalPluralRules = targetWindow.Intl.PluralRules;
-    try {
-      const PluralRulesWrapper: any = function PluralRules(locales?: string | string[], options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : config.languages;
-        if (new.target) {
-          return Reflect.construct(OriginalPluralRules, [effectiveLocales, options], new.target);
-        }
-        return new OriginalPluralRules(effectiveLocales, options);
-      };
-      PluralRulesWrapper.prototype = OriginalPluralRules.prototype;
-      PluralRulesWrapper.supportedLocalesOf = OriginalPluralRules.supportedLocalesOf;
-      Object.setPrototypeOf(PluralRulesWrapper, OriginalPluralRules);
-      targetWindow.Intl.PluralRules = makeNativeFunction(PluralRulesWrapper, OriginalPluralRules, 'PluralRules');
-    } catch (error) {
-      console.warn('Failed to spoof Intl.PluralRules:', error);
+      console.warn(`Failed to spoof Intl.${name}:`, error);
     }
   }
 
@@ -135,67 +95,16 @@ export function installLanguageSpoof(config: LanguageConfig, targetWindow: any =
     }, originalLocaleCompare, 'localeCompare');
   }
 
-  // 9. Spoof Intl.RelativeTimeFormat
-  if (targetWindow.Intl && targetWindow.Intl.RelativeTimeFormat) {
-    const OriginalRelativeTimeFormat = targetWindow.Intl.RelativeTimeFormat;
-    try {
-      const RelativeTimeFormatWrapper: any = function RelativeTimeFormat(locales?: string | string[], options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : config.languages;
-        if (new.target) {
-          return Reflect.construct(OriginalRelativeTimeFormat, [effectiveLocales, options], new.target);
-        }
-        return new OriginalRelativeTimeFormat(effectiveLocales, options);
-      };
-      RelativeTimeFormatWrapper.prototype = OriginalRelativeTimeFormat.prototype;
-      RelativeTimeFormatWrapper.supportedLocalesOf = OriginalRelativeTimeFormat.supportedLocalesOf;
-      Object.setPrototypeOf(RelativeTimeFormatWrapper, OriginalRelativeTimeFormat);
-      targetWindow.Intl.RelativeTimeFormat = makeNativeFunction(RelativeTimeFormatWrapper, OriginalRelativeTimeFormat, 'RelativeTimeFormat');
-    } catch (e) {}
-  }
-
-  // 10. Spoof Intl.ListFormat
-  if (targetWindow.Intl && targetWindow.Intl.ListFormat) {
-    const OriginalListFormat = targetWindow.Intl.ListFormat;
-    try {
-      const ListFormatWrapper: any = function ListFormat(locales?: string | string[], options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : config.languages;
-        if (new.target) {
-          return Reflect.construct(OriginalListFormat, [effectiveLocales, options], new.target);
-        }
-        return new OriginalListFormat(effectiveLocales, options);
-      };
-      ListFormatWrapper.prototype = OriginalListFormat.prototype;
-      ListFormatWrapper.supportedLocalesOf = OriginalListFormat.supportedLocalesOf;
-      Object.setPrototypeOf(ListFormatWrapper, OriginalListFormat);
-      targetWindow.Intl.ListFormat = makeNativeFunction(ListFormatWrapper, OriginalListFormat, 'ListFormat');
-    } catch (e) {}
-  }
-
   // 11. Spoof Date.prototype.toLocaleString / toLocaleDateString / toLocaleTimeString (avoid double-wrapping)
   if (targetWindow.Date && targetWindow.Date.prototype) {
     const dProto = targetWindow.Date.prototype;
-    if (!isSpoofedFunction(dProto.toLocaleString)) {
-      const origToLocaleString = dProto.toLocaleString;
-      dProto.toLocaleString = makeNativeFunction(function toLocaleString(this: any, locales?: any, options?: any) {
+    for (const name of ['toLocaleString', 'toLocaleDateString', 'toLocaleTimeString']) {
+      const original = dProto[name];
+      if (isSpoofedFunction(original)) continue;
+      dProto[name] = makeNativeFunction(function(this: any, locales?: any, options?: any) {
         const effectiveLocales = locales !== undefined ? locales : config.language;
-        return origToLocaleString.call(this, effectiveLocales, options);
-      }, origToLocaleString, 'toLocaleString');
-    }
-
-    if (!isSpoofedFunction(dProto.toLocaleDateString)) {
-      const origToLocaleDateString = dProto.toLocaleDateString;
-      dProto.toLocaleDateString = makeNativeFunction(function toLocaleDateString(this: any, locales?: any, options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : config.language;
-        return origToLocaleDateString.call(this, effectiveLocales, options);
-      }, origToLocaleDateString, 'toLocaleDateString');
-    }
-
-    if (!isSpoofedFunction(dProto.toLocaleTimeString)) {
-      const origToLocaleTimeString = dProto.toLocaleTimeString;
-      dProto.toLocaleTimeString = makeNativeFunction(function toLocaleTimeString(this: any, locales?: any, options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : config.language;
-        return origToLocaleTimeString.call(this, effectiveLocales, options);
-      }, origToLocaleTimeString, 'toLocaleTimeString');
+        return original.call(this, effectiveLocales, options);
+      }, original, name);
     }
   }
 }

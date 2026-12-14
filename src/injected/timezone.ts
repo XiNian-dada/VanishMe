@@ -259,43 +259,23 @@ export function installTimezoneSpoof(
   }, (isMainWindow && originals.dateToTimeString) || targetDateProto.toTimeString);
 
   // 4. Spoof Locale Date/Time methods
-  const originalToLocaleString = (isMainWindow && originals.dateToLocaleString) || targetDateProto.toLocaleString;
-  if (typeof originalToLocaleString === 'function') {
-    targetDateProto.toLocaleString = makeNativeFunction({
-      toLocaleString(this: any, locales?: any, options?: any) {
+  const localeOriginals: Record<string, Function | undefined> = {
+    toLocaleString: (isMainWindow && originals.dateToLocaleString) || targetDateProto.toLocaleString,
+    toLocaleDateString: (isMainWindow && originals.dateToLocaleDateString) || targetDateProto.toLocaleDateString,
+    toLocaleTimeString: (isMainWindow && originals.dateToLocaleTimeString) || targetDateProto.toLocaleTimeString
+  };
+  for (const name of Object.keys(localeOriginals)) {
+    const original = localeOriginals[name];
+    if (typeof original !== 'function') continue;
+    targetDateProto[name] = makeNativeFunction({
+      [name](this: any, locales?: any, options?: any) {
         const effectiveLocales = locales !== undefined ? locales : targetLocale;
         if (!options || !options.timeZone) {
           options = { ...(options || {}), timeZone: targetTimezone };
         }
-        return originalToLocaleString.call(this, effectiveLocales, options);
+        return original.call(this, effectiveLocales, options);
       }
-    }.toLocaleString, originalToLocaleString, 'toLocaleString');
-  }
-
-  const originalToLocaleDateString = (isMainWindow && originals.dateToLocaleDateString) || targetDateProto.toLocaleDateString;
-  if (typeof originalToLocaleDateString === 'function') {
-    targetDateProto.toLocaleDateString = makeNativeFunction({
-      toLocaleDateString(this: any, locales?: any, options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : targetLocale;
-        if (!options || !options.timeZone) {
-          options = { ...(options || {}), timeZone: targetTimezone };
-        }
-        return originalToLocaleDateString.call(this, effectiveLocales, options);
-      }
-    }.toLocaleDateString, originalToLocaleDateString, 'toLocaleDateString');
-  }
-
-  const originalToLocaleTimeString = (isMainWindow && originals.dateToLocaleTimeString) || targetDateProto.toLocaleTimeString;
-  if (typeof originalToLocaleTimeString === 'function') {
-    targetDateProto.toLocaleTimeString = makeNativeFunction({
-      toLocaleTimeString(this: any, locales?: any, options?: any) {
-        const effectiveLocales = locales !== undefined ? locales : targetLocale;
-        if (!options || !options.timeZone) {
-          options = { ...(options || {}), timeZone: targetTimezone };
-        }
-        return originalToLocaleTimeString.call(this, effectiveLocales, options);
-      }
-    }.toLocaleTimeString, originalToLocaleTimeString, 'toLocaleTimeString');
+    }[name], original, name);
   }
 
   // 5. Spoof local-time getters

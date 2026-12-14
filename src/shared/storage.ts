@@ -1,7 +1,7 @@
 import type { PrivacyConfig, InjectedConfig } from './types';
 import { DEFAULT_CONFIG } from './defaults';
 import { applyProfileToConfig } from './profile';
-import { isSiteEnabled, normalizeDomain, normalizeDomainList } from './domain-matcher';
+import { deriveSiteSeed, isSiteEnabled, normalizeDomain, normalizeDomainList } from './domain-matcher';
 
 const STORAGE_KEY = 'bpg_config';
 
@@ -22,6 +22,8 @@ export async function getConfig(): Promise<PrivacyConfig> {
       return {
         ...DEFAULT_CONFIG,
         ...stored,
+        proxy: { ...DEFAULT_CONFIG.proxy, ...stored.proxy },
+        fingerprint: { ...DEFAULT_CONFIG.fingerprint, ...stored.fingerprint },
         domainList: stored.domainList ?? DEFAULT_CONFIG.domainList,
         geolocation: {
           ...DEFAULT_CONFIG.geolocation,
@@ -82,14 +84,36 @@ export async function getEffectiveConfigForUrl(url: string): Promise<InjectedCon
     hostname = '';
   }
 
+  return toInjectedConfig(hostname, config);
+}
+
+export function generateRandomSeed(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) crypto.getRandomValues(bytes);
+  else for (let index = 0; index < bytes.length; index++) bytes[index] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function rotateFingerprintSeed(): Promise<PrivacyConfig> {
+  const config = await getConfig();
+  config.fingerprint = { ...config.fingerprint, seed: generateRandomSeed() };
+  await setConfig(config);
+  return config;
+}
+
+export function toInjectedConfig(hostname: string, config: PrivacyConfig): InjectedConfig {
+  if (!isSiteEnabled(hostname, config)) return { enabled: false, debugMode: false };
+  const { history, ...geolocation } = config.geolocation;
+  const { seed, ...fingerprint } = config.fingerprint;
   return {
-    enabled: isSiteEnabled(hostname, config),
+    enabled: true,
     debugMode: config.debugMode || false,
-    geolocation: config.geolocation,
-    language: config.language,
-    timezone: config.timezone,
-    canvas: config.canvas,
-    webrtc: config.webrtc
+    geolocation,
+    language: { ...config.language, languages: [...config.language.languages] },
+    timezone: { ...config.timezone },
+    canvas: { ...config.canvas, targetFonts: [...config.canvas.targetFonts] },
+    webrtc: { ...config.webrtc },
+    fingerprint: { ...fingerprint, siteSeed: deriveSiteSeed(seed, hostname) }
   };
 }
 

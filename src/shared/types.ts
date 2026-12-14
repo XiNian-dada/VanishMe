@@ -72,7 +72,31 @@ export interface ProfileConfig {
 
 export type MatchMode = 'global' | 'whitelist' | 'blacklist';
 
+export type ProxyProtocol = 'http' | 'socks5';
+export type ProxyRouteScope = 'rules' | 'global';
+export interface ProxyConfig {
+  enabled: boolean;
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  scope: ProxyRouteScope;
+}
+export interface FingerprintConfig {
+  enabled: boolean;
+  seed: string;
+  canvasNoise: boolean;
+  webglNoise: boolean;
+  audioNoise: boolean;
+  hardwareSpoof: boolean;
+}
+export interface InjectedFingerprintConfig extends Omit<FingerprintConfig, 'seed'> {
+  siteSeed: number;
+}
+export type InjectedGeolocationConfig = Omit<GeolocationConfig, 'history'>;
+
 export interface PrivacyConfig {
+  proxy: ProxyConfig;
+  fingerprint: FingerprintConfig;
   globalEnabled: boolean;
   autoIPSync: boolean;
   debugMode: boolean; // 调试模式：是否在控制台输出详细日志
@@ -90,9 +114,10 @@ export interface PrivacyConfig {
 export interface InjectedConfig {
   enabled: boolean;
   debugMode: boolean;
-  geolocation: GeolocationConfig;
-  language: LanguageConfig;
-  timezone: TimezoneConfig;
-  canvas: CanvasConfig;
-  webrtc: WebRTCConfig;
+  geolocation?: InjectedGeolocationConfig;
+  language?: LanguageConfig;
+  timezone?: TimezoneConfig;
+  canvas?: CanvasConfig;
+  webrtc?: WebRTCConfig;
+  fingerprint?: InjectedFingerprintConfig;
 }

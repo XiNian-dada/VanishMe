@@ -2,6 +2,7 @@ import type { InjectedConfig } from '../shared/types';
 import { makeNativeFunction, markAsSpoofed } from './utils';
 
 interface WorkerBootstrapPayload {
+  hardware: { hardwareConcurrency: number; deviceMemory: number } | null;
   language: {
     language: string;
     languages: string[];
@@ -142,6 +143,17 @@ function workerBootstrap(cfg: WorkerBootstrapPayload) {
     const getter = Object.getOwnPropertyDescriptor(holder, clean)!.get!;
     return makeNative(getter, origGetter, 'get ' + clean);
   };
+
+  if (cfg.hardware && g.WorkerNavigator && g.WorkerNavigator.prototype) {
+    for (const [name, value] of Object.entries(cfg.hardware)) {
+      const descriptor = Object.getOwnPropertyDescriptor(g.WorkerNavigator.prototype, name);
+      if (descriptor || name in g.navigator) {
+        Object.defineProperty(g.WorkerNavigator.prototype, name, {
+          get: makeGetter(name, () => value, descriptor?.get), configurable: true, enumerable: true
+        });
+      }
+    }
+  }
 
   // 1. Stealth Function.prototype.toString inside the worker
   if (TargetFunction.prototype && typeof origToString === 'function') {
@@ -307,6 +319,28 @@ function workerBootstrap(cfg: WorkerBootstrapPayload) {
       if (o2 !== o1) ms = wallUtcMs + o2 * 60000;
       return ms;
     };
+
+    const localSetters: Record<string, string> = {
+      setFullYear: 'setUTCFullYear', setMonth: 'setUTCMonth', setDate: 'setUTCDate',
+      setHours: 'setUTCHours', setMinutes: 'setUTCMinutes', setSeconds: 'setUTCSeconds',
+      setMilliseconds: 'setUTCMilliseconds'
+    };
+    const nativeGetTime = dProto.getTime;
+    const nativeSetTime = dProto.setTime;
+    for (const [name, utcName] of Object.entries(localSetters)) {
+      const original = dProto[name];
+      const utcSetter = dProto[utcName];
+      dProto[name] = makeNative({
+        [name](this: Date, ...args: number[]) {
+          const converted = args.slice(0, utcSetter.length).map(Number);
+          const utc = nativeGetTime.call(this);
+          const offset = Number.isNaN(utc) ? 0 : getOff(utc);
+          const local = new OrigDate(utc - offset * 60000);
+          const updated = utcSetter.apply(local, converted);
+          return nativeSetTime.call(this, wallToUtc(updated));
+        }
+      }[name], original, name);
+    }
 
     const isLocalStr = (input: string): boolean => {
       const s = input.trim();
@@ -610,14 +644,20 @@ export function buildWorkerBootstrap(config: InjectedConfig | null): string {
   if (!config || !config.enabled) return '';
   const langEnabled = Boolean(config.language?.enabled);
   const tzEnabled = Boolean(config.timezone?.enabled);
-  if (!langEnabled && !tzEnabled) return '';
+  if (!langEnabled && !tzEnabled && !config.fingerprint?.enabled) return '';
 
   const payload: WorkerBootstrapPayload = {
+    hardware: config.fingerprint?.enabled && config.fingerprint.hardwareSpoof
+      ? {
+        hardwareConcurrency: [4, 8, 12, 16][config.fingerprint.siteSeed % 4],
+        deviceMemory: [4, 8][(config.fingerprint.siteSeed >>> 2) % 2]
+      }
+      : null,
     language: langEnabled
-      ? { language: config.language.language, languages: [...config.language.languages] }
+      ? { language: config.language!.language, languages: [...config.language!.languages] }
       : null,
     timezone: tzEnabled
-      ? { timezone: config.timezone.timezone, offsetMinutes: config.timezone.offsetMinutes }
+      ? { timezone: config.timezone!.timezone, offsetMinutes: config.timezone!.offsetMinutes }
       : null
   };
 

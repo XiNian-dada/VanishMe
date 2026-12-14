@@ -1,5 +1,6 @@
 import type { InjectedConfig } from '../shared/types';
 import { isSecurityChallenge, isSiteEnabled } from '../shared/domain-matcher';
+import { toInjectedConfig } from '../shared/storage';
 import { saveOriginalMethods, makeNativeFunction, createNativeGetter } from './utils';
 import { installGeolocationSpoof } from './geolocation';
 import { installPermissionsSpoof } from './permissions';
@@ -45,7 +46,7 @@ import { installWorkerSpoof } from './worker';
       }
       if (config.geolocation && config.geolocation.enabled) {
         installGeolocationSpoof(config.geolocation, targetWin);
-        installPermissionsSpoof(config.geolocation, targetWin);
+        installPermissionsSpoof({ ...config.geolocation, history: [] }, targetWin);
       }
       if (config.timezone && config.timezone.enabled) {
         installTimezoneSpoof(config.timezone, targetWin, config.language?.language);
@@ -54,7 +55,7 @@ import { installWorkerSpoof } from './worker';
         installLanguageSpoof(config.language, targetWin);
         installSpeechSpoof(targetWin);
       }
-      if (config.language?.enabled || config.timezone?.enabled) {
+      if (config.language?.enabled || config.timezone?.enabled || config.fingerprint?.enabled) {
         installWorkerSpoof(() => activeConfig, targetWin);
       }
       if (targetWin !== window && config.canvas && config.canvas.enabled) {
@@ -70,6 +71,10 @@ import { installWorkerSpoof } from './worker';
 
   function applyConfig(config: InjectedConfig) {
     if (!config) return;
+    if (protectedWindows.has(window) && !config.enabled) {
+      log('Ignoring disable update on already protected window');
+      return;
+    }
     activeConfig = config;
     debugMode = config.debugMode || false;
 
@@ -105,28 +110,44 @@ import { installWorkerSpoof } from './worker';
       if (bootConfig) {
         sessionStorage.removeItem(CACHE_KEY);
       } else if (config && config.enabled) {
-        sessionStorage.setItem(CACHE_KEY, JSON.stringify(config));
+        sessionStorage.setItem(CACHE_KEY, JSON.stringify(sanitizeConfig(config)));
       } else {
         sessionStorage.removeItem(CACHE_KEY);
       }
     } catch {}
   }
 
+  function sanitizeConfig(config: InjectedConfig): InjectedConfig {
+    if (!config.enabled) return { enabled: false, debugMode: false };
+    const clean: InjectedConfig = { enabled: true, debugMode: config.debugMode || false };
+    if (config.geolocation) {
+      const { history, ...geolocation } = config.geolocation as any;
+      clean.geolocation = geolocation;
+    }
+    if (config.language) clean.language = { ...config.language };
+    if (config.timezone) clean.timezone = { ...config.timezone };
+    if (config.canvas) clean.canvas = { ...config.canvas, targetFonts: [...(config.canvas.targetFonts || [])] };
+    if (config.webrtc) clean.webrtc = { ...config.webrtc };
+    if (config.fingerprint) {
+      const { enabled, siteSeed, canvasNoise, webglNoise, audioNoise, hardwareSpoof } = config.fingerprint;
+      clean.fingerprint = { enabled, siteSeed, canvasNoise, webglNoise, audioNoise, hardwareSpoof };
+    }
+    return clean;
+  }
+
   if (bootConfig) {
-    applyConfig({
-      enabled: isSiteEnabled(window.location.hostname, bootConfig),
-      debugMode: bootConfig.debugMode || false,
-      geolocation: bootConfig.geolocation,
-      timezone: bootConfig.timezone,
-      language: bootConfig.language,
-      canvas: bootConfig.canvas,
-      webrtc: bootConfig.webrtc
-    });
+    const enabled = isSiteEnabled(window.location.hostname, bootConfig);
+    const config = !enabled ? { enabled: false, debugMode: false }
+      : bootConfig.matchMode && bootConfig.domainList && bootConfig.siteRules
+        ? toInjectedConfig(window.location.hostname, bootConfig)
+        : sanitizeConfig({ ...bootConfig, enabled: true });
+    cacheConfig(config);
+    applyConfig(config);
   } else try {
     const raw = sessionStorage.getItem(CACHE_KEY);
     const cached = raw ? JSON.parse(raw) : null;
     if (cached && typeof cached === 'object' && cached.enabled === true) {
-      applyConfig(cached);
+      applyConfig(sanitizeConfig(cached));
     }
   } catch {}
 
@@ -139,16 +160,18 @@ import { installWorkerSpoof } from './worker';
 
   window.addEventListener('message', (event) => {
     if (event.source !== window || !event.data) return;
+    const incoming = event.data.config;
+    if (!incoming || typeof incoming !== 'object' || typeof incoming.enabled !== 'boolean') return;
 
     if (event.data.type === '__VM_RES__' && event.data.nonce === nonce) {
       if (liveConfigApplied) return;
       liveConfigApplied = true;
 
-      const config: InjectedConfig = event.data.config;
+      const config = sanitizeConfig(incoming);
       cacheConfig(config);
       applyConfig(config);
     } else if (event.data.type === '__VM_UPDATE__') {
-      const config: InjectedConfig = event.data.config;
+      const config = sanitizeConfig(incoming);
       cacheConfig(config);
       applyConfig(config);
     }

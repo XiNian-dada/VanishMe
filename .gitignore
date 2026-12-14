@@ -5,6 +5,8 @@ VanishMe-*/
 *.zip
 .DS_Store
 **/.DS_Store
+Thumbs.db
+**/Thumbs.db
 
 # TypeScript compiled output (keep only .ts source files)
 src/**/*.js

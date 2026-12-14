@@ -118,6 +118,8 @@ export const DEFAULT_PROFILES: Profile[] = [
 ];
 
 export const DEFAULT_CONFIG: PrivacyConfig = {
+  proxy: { enabled: false, protocol: 'http', host: '127.0.0.1', port: 7890, scope: 'rules' },
+  fingerprint: { enabled: true, seed: 'vm-seed-default-v1', canvasNoise: true, webglNoise: true, audioNoise: true, hardwareSpoof: true },
   globalEnabled: true,
   autoIPSync: false,
   debugMode: false, // 默认关闭调试日志
