@@ -57,6 +57,12 @@ export function createContextMenus(): void {
       title: 'Reset WebRTC policy',
       contexts: ['action']
     });
+
+    chrome.contextMenus.create({
+      id: 'detect-local-proxy',
+      title: 'Auto-detect local proxy & sync IP',
+      contexts: ['action']
+    });
   });
 }
 
@@ -85,6 +91,9 @@ export function handleContextMenuClick(
       break;
     case 'reset-webrtc':
       handleResetWebRTC();
+      break;
+    case 'detect-local-proxy':
+      void chrome.runtime.sendMessage({ type: 'vm-detect-proxy' });
       break;
   }
 }
