@@ -23,7 +23,10 @@ jobs:
         run: npm ci
 
       - name: Build extension
-        run: npm run build
+        run: npm run build:all
+
+      - name: Test extension
+        run: npm test
 
       - name: Get version from tag
         id: get_version
@@ -33,6 +36,9 @@ jobs:
         run: |
           cd dist
           zip -r ../vanishme-v${{ steps.get_version.outputs.VERSION }}.zip .
+          cd ..
+          cd dist-firefox
+          zip -r ../vanishme-firefox-v${{ steps.get_version.outputs.VERSION }}.zip .
           cd ..
 
       - name: Generate changelog
@@ -58,7 +64,9 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
-          files: vanishme-v${{ steps.get_version.outputs.VERSION }}.zip
+          files: |
+            vanishme-v${{ steps.get_version.outputs.VERSION }}.zip
+            vanishme-firefox-v${{ steps.get_version.outputs.VERSION }}.zip
           body: |
             ## VanishMe v${{ steps.get_version.outputs.VERSION }}
 
@@ -96,5 +104,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: vanishme-v${{ steps.get_version.outputs.VERSION }}
-          path: dist/
+          path: |
+            dist/
+            dist-firefox/
           retention-days: 30

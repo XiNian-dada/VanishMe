@@ -20,6 +20,57 @@ export const COMMON_LOCAL_PROXIES: ReadonlyArray<{ port: number; protocols: Prox
 
 export const LOCAL_BYPASS_LIST = ['localhost', '127.0.0.1', '[::1]', '<local>', '*.local', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'];
 export const IP_PROBE_HOSTS = ['ipwhois.app', 'ipwho.is', 'ipapi.co', '1.1.1.1'];
+const getFirefoxProxy = () => {
+  const proxy = (globalThis as any).browser?.proxy;
+  return typeof proxy?.onRequest?.addListener === 'function' ? proxy : null;
+};
+let activeFirefoxProbe: Candidate | null = null;
+let activeFirefoxConfig: PrivacyConfig | null = null;
+let attachedFirefoxProxy: any = null;
+const matchesHost = (host: string, domains: readonly string[]) => domains.some(domain => host === domain || host.endsWith(`.${domain}`));
+
+export function shouldRouteHostThroughProxy(rawHost: string, config: PrivacyConfig): 'DIRECT' | 'PROXY' {
+  const host = String(rawHost || '').toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1' || /^127\./.test(host) || /(^|\.)local$/.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2[0-9]|3[01])\./.test(host) || (!host.includes('.') && !host.includes(':'))) return 'DIRECT';
+  if (matchesHost(host, IP_PROBE_HOSTS) || config.proxy.scope === 'global') return 'PROXY';
+  if (Object.prototype.hasOwnProperty.call(config.siteRules || {}, host)) {
+    const rule = config.siteRules[host];
+    return (typeof rule === 'object' ? rule.enabled : rule) ? 'PROXY' : 'DIRECT';
+  }
+  if (config.matchMode === 'global') return 'PROXY';
+  if (config.matchMode !== 'blacklist' && matchesHost(host, SECURITY_CHALLENGE_DOMAINS)) return 'PROXY';
+  const matched = normalizeDomainList(config.domainList).some(pattern => new RegExp(`^${domainPatternSource(pattern)}$`, 'i').test(host));
+  return (config.matchMode === 'whitelist' ? matched : !matched) ? 'PROXY' : 'DIRECT';
+}
+
+export function toFirefoxProxyInfo(protocol: ProxyProtocol, host: string, port: number) {
+  const rawHost = normalizeProxyHost(host).replace(/^\[|\]$/g, '');
+  if (!isValidProxyPort(port)) throw new Error('Invalid proxy port');
+  return protocol === 'http' ? { type: 'http', host: rawHost, port } : { type: 'socks', host: rawHost, port, proxyDNS: true };
+}
+
+function firefoxRequestListener(details: { url: string }) {
+  let host: string;
+  try { host = new URL(details.url).hostname.toLowerCase().replace(/\.$/, ''); } catch { return { type: 'direct' }; }
+  if (activeFirefoxProbe && matchesHost(host, IP_PROBE_HOSTS)) return toFirefoxProxyInfo(activeFirefoxProbe.protocol, activeFirefoxProbe.host, activeFirefoxProbe.port);
+  if (activeFirefoxConfig && shouldRouteHostThroughProxy(host, activeFirefoxConfig) === 'PROXY') {
+    const proxy = activeFirefoxConfig.proxy;
+    return toFirefoxProxyInfo(proxy.protocol, proxy.host, proxy.port);
+  }
+  return { type: 'direct' };
+}
+
+function syncFirefoxListener() {
+  const proxy = getFirefoxProxy();
+  if (attachedFirefoxProxy && (attachedFirefoxProxy !== proxy || (!activeFirefoxConfig && !activeFirefoxProbe))) {
+    attachedFirefoxProxy.onRequest.removeListener(firefoxRequestListener);
+    attachedFirefoxProxy = null;
+  }
+  if (proxy && !attachedFirefoxProxy && (activeFirefoxConfig || activeFirefoxProbe)) {
+    proxy.onRequest.addListener(firefoxRequestListener, { urls: ['<all_urls>'] });
+    attachedFirefoxProxy = proxy;
+  }
+}
 
 export function normalizeProxyHost(host: string): string {
   const value = String(host ?? '').trim() || '127.0.0.1';
@@ -75,6 +126,7 @@ export function buildProxyPacScript(config: PrivacyConfig): string {
 }
 
 async function proxyControl(): Promise<{ controllable: boolean; levelOfControl?: string }> {
+  if (getFirefoxProxy()) return { controllable: true, levelOfControl: 'controllable_by_this_extension' };
   const settings = chrome.proxy?.settings;
   if (!settings) return { controllable: false };
   if (typeof settings.get !== 'function') return { controllable: true };
@@ -105,6 +157,14 @@ function invokeSetting(method: Function, details: object): Promise<any> {
 }
 
 async function applyProxyConfigUnlocked(config: PrivacyConfig): Promise<{ applied: boolean; controllable: boolean; levelOfControl?: string }> {
+  if (getFirefoxProxy()) {
+    if (config.globalEnabled && config.proxy?.enabled) {
+      toFirefoxProxyInfo(config.proxy.protocol, config.proxy.host, config.proxy.port);
+      activeFirefoxConfig = structuredClone(config);
+    } else activeFirefoxConfig = null;
+    syncFirefoxListener();
+    return { applied: Boolean(activeFirefoxConfig), controllable: true, levelOfControl: 'controllable_by_this_extension' };
+  }
   const settings = chrome.proxy?.settings;
   if (!settings) return { applied: false, controllable: false };
   const control = await proxyControl();
@@ -137,7 +197,11 @@ export async function probeGeoIPThroughCandidate(candidate: Candidate, timeoutMs
   const token = formatPacProxyToken(candidate.protocol, candidate.host, candidate.port);
   const hosts = JSON.stringify(IP_PROBE_HOSTS);
   const pac = `var hosts=${hosts};var token=${JSON.stringify(token)};function FindProxyForURL(url,host){host=String(host||'').toLowerCase().replace(/\\.$/,'');return hosts.some(function(d){return host===d||host.slice(-(d.length+1))==='.'+d;})?token:'DIRECT';}`;
-  await invokeSetting(chrome.proxy.settings.set, { scope: 'regular', value: { mode: 'pac_script', pacScript: { data: pac, mandatory: false } } });
+  const firefox = getFirefoxProxy();
+  if (firefox) {
+    activeFirefoxProbe = candidate;
+    syncFirefoxListener();
+  } else await invokeSetting(chrome.proxy.settings.set, { scope: 'regular', value: { mode: 'pac_script', pacScript: { data: pac, mandatory: false } } });
   const controller = new AbortController();
   try {
     const data = await fetchJsonWithTimeout('https://ipwhois.app/json/', controller, timeoutMs);
@@ -155,6 +219,11 @@ export async function probeGeoIPThroughCandidate(candidate: Candidate, timeoutMs
       return normalized;
     } catch {
       throw firstError;
+    }
+  } finally {
+    if (firefox) {
+      activeFirefoxProbe = null;
+      syncFirefoxListener();
     }
   }
 }

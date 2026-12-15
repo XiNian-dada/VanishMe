@@ -149,6 +149,8 @@ npm run build
 
 遇到安装异常？请查阅 [详细安装与故障排查文档](INSTALL.md)。
 
+**Firefox 128+**：运行 `npm run build:firefox` 生成 `dist-firefox/`。打开 `about:debugging#/runtime/this-firefox`，点击“临时载入附加组件”，选择该目录的 `manifest.json`（浏览器重启后需重新载入）。`npm run build:all` 同时构建 Chromium 和 Firefox。
+
 ---
 
 ## 指纹检测效果实测
@@ -277,6 +279,8 @@ npm run build
 ```
 
 For configuration steps, refer to the [US Proxy Configuration Guide](CONFIG_GUIDE.md) and [Installation Guide](INSTALL.md).
+
+**Firefox 128+**: Run `npm run build:firefox` to generate `dist-firefox/`. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select its `manifest.json` (reload after restarting Firefox). `npm run build:all` builds both targets.
 
 ## License
 

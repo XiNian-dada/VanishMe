@@ -5,7 +5,11 @@ const ACCEPT_LANGUAGE_RULE_ID_START = 1;
 const ACCEPT_LANGUAGE_RULE_ID_END = 1000;
 
 // DNR 默认不匹配 main_frame，必须显式列出，否则页面导航会发送真实的 Accept-Language。
-const ACCEPT_LANGUAGE_RESOURCE_TYPES = Object.values(chrome.declarativeNetRequest.ResourceType);
+const ACCEPT_LANGUAGE_RESOURCE_TYPES = Object.values(chrome.declarativeNetRequest?.ResourceType ?? {
+  main_frame: 'main_frame', sub_frame: 'sub_frame', stylesheet: 'stylesheet', script: 'script',
+  image: 'image', font: 'font', object: 'object', xmlhttprequest: 'xmlhttprequest',
+  ping: 'ping', csp_report: 'csp_report', media: 'media', websocket: 'websocket', other: 'other'
+}) as chrome.declarativeNetRequest.ResourceType[];
 
 /** 使用与页面相同的域名边界，避免 requestDomains 隐式匹配子域名。 */
 function createRuleCondition(pattern: string): chrome.declarativeNetRequest.RuleCondition {

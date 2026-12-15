@@ -1,14 +1,15 @@
 import type { PrivacyConfig } from '../shared/types';
 
 export async function applyWebRTCPolicy(config: PrivacyConfig): Promise<void> {
-  if (!chrome.privacy?.network?.webRTCIPHandlingPolicy) {
+  const setting = (globalThis as any).browser?.privacy?.network?.webRTCIPHandlingPolicy || chrome.privacy?.network?.webRTCIPHandlingPolicy;
+  if (!setting) {
     console.warn('WebRTC IP handling policy API not available');
     return;
   }
 
   try {
     const policy = config.webrtc.enabled ? config.webrtc.policy : 'default';
-    await chrome.privacy.network.webRTCIPHandlingPolicy.set({
+    await setting.set({
       value: policy
     });
   } catch (error) {
@@ -17,12 +18,13 @@ export async function applyWebRTCPolicy(config: PrivacyConfig): Promise<void> {
 }
 
 export async function resetWebRTCPolicy(): Promise<void> {
-  if (!chrome.privacy?.network?.webRTCIPHandlingPolicy) {
+  const setting = (globalThis as any).browser?.privacy?.network?.webRTCIPHandlingPolicy || chrome.privacy?.network?.webRTCIPHandlingPolicy;
+  if (!setting) {
     return;
   }
 
   try {
-    await chrome.privacy.network.webRTCIPHandlingPolicy.set({
+    await setting.set({
       value: 'default'
     });
   } catch (error) {

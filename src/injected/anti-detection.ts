@@ -72,7 +72,7 @@ export function installAntiDetection(
   const cleanStackString = (str: any): string => {
     if (typeof str !== 'string') return str;
     return str
-      .replace(/(?:chrome-extension|extension|ms-browser-extension):\/\/[^\s\n\)]+/g, 'native')
+      .replace(/(?:chrome-extension|moz-extension|safari-web-extension|extension|ms-browser-extension):\/\/[^\s\n\)]+/g, 'native')
       .replace(/injected\.js/g, 'native')
       .replace(/VanishMe[^\s\n\)]*/g, '');
   };

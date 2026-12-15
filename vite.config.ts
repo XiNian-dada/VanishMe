@@ -2,25 +2,27 @@ import { defineConfig } from 'vite';
 import { build } from 'esbuild';
 import { resolve } from 'path';
 import { viteStaticCopy } from 'vite-plugin-static-copy';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { buildManifest } from './scripts/build-manifest.mjs';
+
+const TARGET_BROWSER = process.env.TARGET_BROWSER === 'firefox' ? 'firefox' : 'chrome';
+const outDir = TARGET_BROWSER === 'firefox' ? 'dist-firefox' : 'dist';
 
 export default defineConfig({
   plugins: [
     {
       name: 'standalone-content-scripts',
       async closeBundle() {
+        writeFileSync(resolve(outDir, 'manifest.json'), JSON.stringify(buildManifest(JSON.parse(readFileSync('manifest.json', 'utf8')), TARGET_BROWSER), null, 2));
         // Manifest content scripts require self-contained classic scripts.
         await build({
           entryPoints: ['src/content/content.ts', 'src/injected/injected.ts'],
-          outdir: 'dist', outbase: 'src', bundle: true, format: 'iife', target: 'es2020'
+          outdir: outDir, outbase: 'src', bundle: true, format: 'iife', target: 'es2020'
         });
       }
     },
     viteStaticCopy({
       targets: [
-        {
-          src: 'manifest.json',
-          dest: '.'
-        },
         {
           src: 'public/icons/*',
           dest: 'icons'
@@ -52,7 +54,7 @@ export default defineConfig({
     })
   ],
   build: {
-    outDir: 'dist',
+    outDir,
     emptyOutDir: true,
     rollupOptions: {
       input: {
