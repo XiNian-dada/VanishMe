@@ -39,6 +39,10 @@ body {
   padding: 16px;
 }
 
+.proxy-row { display: grid; grid-template-columns: 90px 1fr 76px; gap: 6px; margin: 8px 0; }
+.config-content .site-actions button { flex: 1; }
+.config-content .hint { margin: 8px 0; }
+
 header {
   margin-bottom: 16px;
   padding-bottom: 12px;

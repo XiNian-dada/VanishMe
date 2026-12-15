@@ -1,8 +1,10 @@
 import './options.css';
 import { normalizeDomainList } from '../shared/domain-matcher';
 import { getConfig, setConfig, resetConfig, applyProfile, saveConfigChanges } from '../shared/storage';
-import { DEFAULT_PROFILES } from '../shared/defaults';
+import { DEFAULT_CONFIG, DEFAULT_PROFILES } from '../shared/defaults';
 import type { PrivacyConfig, Profile } from '../shared/types';
+import { populateSharedConfig, readSharedConfig, applyGeoIPToForm } from '../shared/config-form';
+import { rotateFingerprintSeed } from '../shared/storage';
 
 let currentConfig: PrivacyConfig;
 let savedConfig: PrivacyConfig;
@@ -93,6 +95,7 @@ async function loadConfig() {
   // WebRTC
   webrtcEnabledEl.checked = currentConfig.webrtc.enabled;
   webrtcPolicyEl.value = currentConfig.webrtc.policy;
+  populateSharedConfig(currentConfig);
 
   renderProfiles();
   renderSiteRules();
@@ -348,60 +351,11 @@ async function handleGetFromIP() {
     getFromIPBtn.disabled = true;
     getFromIPBtn.textContent = '获取中...';
 
-    // Use ipwhois.app API (free, no API key required)
-    const response = await fetch('https://ipwhois.app/json/');
-    if (!response.ok) {
-      throw new Error('Failed to fetch IP info');
-    }
-
-    const data = await response.json();
-
-    if (!data.success || !data.latitude || !data.longitude) {
-      throw new Error('No location data in response');
-    }
-
-    // 1. Fill geolocation
-    latitudeEl.value = data.latitude.toString();
-    longitudeEl.value = data.longitude.toString();
-    geolocationEnabledEl.checked = true;
-
-    // 2. Fill timezone
-    if (data.timezone) {
-      timezoneEl.value = data.timezone;
-      timezoneEnabledEl.checked = true;
-
-      // Calculate offset from timezone_gmtOffset (in seconds)
-      // timezone_gmtOffset = -25200 (LA, UTC-7) -> -25200 / 3600 = -7
-      const utcOffsetHours = data.timezone_gmtOffset / 3600;
-      utcOffsetEl.value = utcOffsetHours.toString();
-    }
-
-    // 3. Fill language based on country code
-    if (data.country_code) {
-      const languageMap: Record<string, { language: string; languages: string[]; acceptLanguage: string }> = {
-        'US': { language: 'en-US', languages: ['en-US', 'en'], acceptLanguage: 'en-US,en;q=0.9' },
-        'GB': { language: 'en-GB', languages: ['en-GB', 'en'], acceptLanguage: 'en-GB,en;q=0.9' },
-        'CN': { language: 'zh-CN', languages: ['zh-CN', 'zh'], acceptLanguage: 'zh-CN,zh;q=0.9' },
-        'JP': { language: 'ja-JP', languages: ['ja-JP', 'ja'], acceptLanguage: 'ja-JP,ja;q=0.9' },
-        'KR': { language: 'ko-KR', languages: ['ko-KR', 'ko'], acceptLanguage: 'ko-KR,ko;q=0.9' },
-        'DE': { language: 'de-DE', languages: ['de-DE', 'de'], acceptLanguage: 'de-DE,de;q=0.9' },
-        'FR': { language: 'fr-FR', languages: ['fr-FR', 'fr'], acceptLanguage: 'fr-FR,fr;q=0.9' },
-        'SG': { language: 'en-SG', languages: ['en-SG', 'en'], acceptLanguage: 'en-SG,en;q=0.9' },
-        'TW': { language: 'zh-TW', languages: ['zh-TW', 'zh'], acceptLanguage: 'zh-TW,zh;q=0.9' },
-        'HK': { language: 'zh-HK', languages: ['zh-HK', 'zh'], acceptLanguage: 'zh-HK,zh;q=0.9' },
-      };
-
-      const langConfig = languageMap[data.country_code] || { language: 'en-US', languages: ['en-US', 'en'], acceptLanguage: 'en-US,en;q=0.9' };
-      languageEl.value = langConfig.language;
-      languagesEl.value = langConfig.languages.join(', ');
-      acceptLanguageEl.value = langConfig.acceptLanguage;
-      languageEnabledEl.checked = true;
-    }
-
+    const data = await applyGeoIPToForm();
     // 4. Auto-save
     await saveSettings();
 
-    alert(`已从 IP 获取并保存配置：\n${data.city}, ${data.country}\n纬度: ${data.latitude}\n经度: ${data.longitude}\n时区: ${data.timezone || 'N/A'}`);
+    alert(`已从 IP 获取并保存配置：${data.city}, ${data.country}`);
   } catch (error) {
     console.error('Failed to get config from IP:', error);
     alert('从 IP 获取配置失败，请手动输入或稍后重试');
@@ -428,19 +382,19 @@ async function saveSettings() {
     const acc = parseFloat(accuracyEl.value);
     const utcOffsetHours = parseFloat(utcOffsetEl.value);
 
-    if (lat < -90 || lat > 90) {
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
       alert('纬度必须在 -90 到 90 之间');
       return;
     }
-    if (lon < -180 || lon > 180) {
+    if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
       alert('经度必须在 -180 到 180 之间');
       return;
     }
-    if (acc <= 0) {
+    if (!Number.isFinite(acc) || acc <= 0) {
       alert('精度必须大于 0');
       return;
     }
-    if (utcOffsetHours < -12 || utcOffsetHours > 14) {
+    if (!Number.isFinite(utcOffsetHours) || utcOffsetHours < -12 || utcOffsetHours > 14) {
       alert('UTC 偏移必须在 -12 到 +14 小时之间');
       return;
     }
@@ -472,6 +426,7 @@ async function saveSettings() {
 
     currentConfig.webrtc.enabled = webrtcEnabledEl.checked;
     currentConfig.webrtc.policy = webrtcPolicyEl.value as any;
+    currentConfig = readSharedConfig(currentConfig);
 
     await saveConfigChanges(savedConfig, currentConfig);
     savedConfig = structuredClone(currentConfig);
@@ -479,7 +434,7 @@ async function saveSettings() {
     alert('设置已保存');
   } catch (error) {
     console.error('Failed to save config:', error);
-    alert('保存配置失败');
+    alert(error instanceof Error ? error.message : '保存配置失败');
   }
 }
 
@@ -544,7 +499,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
 
     btn.classList.add('active');
-    document.querySelector(`.tab-content[data-tab="${targetTab}"]`)?.classList.add('active');
+    document.querySelector?.(`.tab-content[data-tab="${targetTab}"]`)?.classList.add('active');
   });
 });
 
@@ -555,6 +510,36 @@ confirmSaveProfileBtn.addEventListener('click', handleSaveAsCustom);
 cancelSaveProfileBtn.addEventListener('click', closeSaveAsCustomModal);
 
 getFromIPBtn.addEventListener('click', handleGetFromIP);
+
+async function handleProxyMessage(type: 'vm-detect-proxy' | 'vm-test-proxy') {
+  const hint = document.getElementById('proxyStatusHint')!;
+  const detect = document.getElementById('detectProxyBtn') as HTMLButtonElement;
+  detect.disabled = true; hint.textContent = '正在检测代理并同步地区…';
+  try {
+    const host = (document.getElementById('proxyHost') as HTMLInputElement).value;
+    const port = Number((document.getElementById('proxyPort') as HTMLInputElement).value);
+    const protocol = (document.getElementById('proxyProtocol') as HTMLSelectElement).value;
+    const result = await chrome.runtime?.sendMessage?.(type === 'vm-detect-proxy'
+      ? { type, preferredHost: host, preferredPort: port, preferredProtocol: protocol, scope: (document.getElementById('proxyScope') as HTMLSelectElement).value }
+      : { type, host, port, protocol, syncGeo: true });
+    if (!result?.success) throw new Error(result?.error || '未能连接本机代理');
+    await loadConfig();
+    hint.textContent = result.proxy ? `已连接 ${result.proxy.protocol.toUpperCase()} ${result.proxy.host}:${result.proxy.port}${result.ip ? ` · 出口 ${result.ip} (${result.countryCode || ''} / ${result.timezone || ''})` : ''}` : `代理连通 · 出口 ${result.ip || ''} (${result.countryCode || ''} / ${result.timezone || ''})`;
+  } catch (error) { hint.textContent = error instanceof Error ? error.message : '代理检测失败'; }
+  finally { detect.disabled = false; }
+}
+document.getElementById('detectProxyBtn')?.addEventListener('click', () => void handleProxyMessage('vm-detect-proxy'));
+document.getElementById('testProxyBtn')?.addEventListener('click', () => void handleProxyMessage('vm-test-proxy'));
+document.getElementById('rotateSeedBtn')?.addEventListener('click', async () => { await rotateFingerprintSeed(); currentConfig = await getConfig(); savedConfig.fingerprint = structuredClone(currentConfig.fingerprint); populateSharedConfig(currentConfig); alert('虚拟指纹身份已更新'); });
+document.getElementById('resetFonts')?.addEventListener('click', async () => {
+  const latest = await getConfig();
+  latest.canvas.targetFonts = [...DEFAULT_CONFIG.canvas.targetFonts];
+  await setConfig(latest);
+  currentConfig.canvas.targetFonts = [...DEFAULT_CONFIG.canvas.targetFonts];
+  savedConfig.canvas.targetFonts = [...DEFAULT_CONFIG.canvas.targetFonts];
+  alert('字体屏蔽列表已更新到最新默认值');
+});
+void chrome.runtime?.sendMessage?.({ type: 'vm-proxy-status' })?.then((status: any) => { if (status?.controllable === false && status?.levelOfControl === 'controlled_by_other_extensions') document.getElementById('proxyStatusHint')!.textContent = '另一个代理扩展当前正在控制代理设置。'; })?.catch?.(() => {});
 
 exportConfigBtn.addEventListener('click', exportConfiguration);
 importConfigBtn.addEventListener('click', importConfiguration);

@@ -32,7 +32,7 @@
 > [!IMPORTANT]
 > **使用前提与定位声明 (Prerequisites & Scope)**
 > - **环境一致性校准**：VanishMe 的职责是将客户端指纹（时区、地理位置、语言、请求头、字体、语音模型）与你的代理节点对齐。
-> - **非代理服务**：本扩展**不提供代理或翻墙能力**，必须与系统代理或代理扩展（如 Clash、Sing-box、SwitchyOmega 等）配合使用。
+> - **代理选择**：可继续搭配 Clash、v2rayN、Sing-box 等外部客户端；也可启用内置本机代理接管，通过 PAC 按名单分流或全局代理，并一键检测 7890/7897/10808/10809/2080/1080 等常见端口、同步出口 IP 环境。无需开启系统级 TUN/代理。
 
 ---
 
@@ -68,6 +68,10 @@ flowchart TD
 ---
 
 ## 核心特性 (v1.2.5)
+
+- **可选本机代理接管与端口检测**：PAC 名单分流或全局代理，自动探测常见本机端口并同步出口 IP 地区。
+- **站点密钥确定性虚拟指纹**：同站点在重绘间保持稳定，跨站点隔离 Canvas、WebGL、Audio、硬件与媒体设备特征，支持一键轮换种子。
+- **加固主世界桥接安全**：未启用站点不暴露配置或历史，收紧 `web_accessible_resources`。
 
 ### 1. 深度人机验证与现代应用兼容
 - **Cloudflare Turnstile / Challenge 完美兼容**：自动识别并绝对豁免第三方安全验证沙箱（`challenges.cloudflare.com`、`hcaptcha.com` 等），验证沙箱内不注入代码且豁免 DNR 请求头改写，彻底根除 `Error: 600010`。
@@ -223,9 +227,13 @@ Modern anti-fraud and risk engines evaluate browser fingerprints and runtime env
 **VanishMe** resolves environment discrepancies by synchronously reconciling network-level request headers and in-page JavaScript APIs.
 
 > [!IMPORTANT]
-> **Prerequisites**: VanishMe aligns your browser environment to match your proxy; **it does not provide proxy or VPN capabilities itself**. Please use it alongside an established proxy tool.
+> **Proxy options**: VanishMe continues to work with external clients such as Clash, v2rayN, and Sing-box. Its optional built-in local proxy takeover can route through a detected local port using PAC rule-based split routing or global proxying, and synchronize the exit-IP environment. System-wide TUN or proxy mode is not required.
 
 ## Key Features (v1.2.5)
+
+- **Optional Local Proxy Takeover**: PAC rule-based split routing or global proxy mode, one-click detection of common local ports (7890/7897/10808/10809/2080/1080), and exit-IP environment synchronization.
+- **Site-Keyed Deterministic Virtual Fingerprint**: Stable across redraws on one site and unlinkable across sites for Canvas, WebGL, Audio, hardware, and MediaDevices, with one-click seed rotation.
+- **Hardened Main-World Bridge Security**: No config or history exposure on disabled sites, with stripped `web_accessible_resources`.
 
 ### 1. Bot Verification & Modern App Compatibility
 - **Cloudflare Turnstile / Challenge Compatibility**: Exempts verification sandboxes (`challenges.cloudflare.com`, `hcaptcha.com`) from injection and DNR header manipulation, completely resolving Turnstile `Error: 600010`.

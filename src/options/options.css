@@ -97,6 +97,10 @@ h3 {
   gap: 6px;
 }
 
+.tab-content[data-tab="proxy"] .input-row { display: grid; grid-template-columns: 110px 1fr 100px; gap: 8px; margin: 12px 0; }
+.tab-content[data-tab="proxy"] .action-buttons { display: grid; gap: 8px; }
+.tab-content[data-tab="fingerprint"] .checkbox-label { margin: 12px 0; }
+
 .input-group label {
   font-size: 13px;
   color: #888;

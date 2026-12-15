@@ -70,6 +70,8 @@
         <button class="tab-btn" data-tab="timezone">时区</button>
         <button class="tab-btn" data-tab="language">语言</button>
         <button class="tab-btn" data-tab="webrtc">WebRTC</button>
+        <button class="tab-btn" data-tab="proxy">本机代理</button>
+        <button class="tab-btn" data-tab="fingerprint">虚拟指纹 &amp; 字体</button>
       </div>
 
       <div class="tab-content active" data-tab="geolocation">
@@ -154,6 +156,20 @@
             <option value="disable_non_proxied_udp">禁用非代理 UDP（推荐）</option>
           </select>
         </div>
+      </div>
+
+      <div class="tab-content" data-tab="proxy">
+        <label class="checkbox-label"><input type="checkbox" id="proxyEnabled"><span>启用本机代理接管</span></label>
+        <div class="input-group"><label>流量范围</label><select id="proxyScope" class="input"><option value="rules">按匹配模式与名单分流 (推荐)</option><option value="global">全局接管所有网页流量</option></select></div>
+        <div class="input-row"><select id="proxyProtocol" class="input"><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select><input id="proxyHost" class="input" placeholder="127.0.0.1"><input id="proxyPort" class="input" type="number" min="1" max="65535" placeholder="7890"></div>
+        <div class="action-buttons"><button id="detectProxyBtn" class="btn-primary">🔍 自动扫描本机常见代理端口 (Clash / v2rayN / Sing-box) 并同步出口 IP</button><button id="testProxyBtn" class="btn-secondary">⚡ 测试指定端口并同步地区</button></div><p id="proxyStatusHint" class="hint" aria-live="polite"></p>
+      </div>
+
+      <div class="tab-content" data-tab="fingerprint">
+        <label class="checkbox-label"><input type="checkbox" id="fingerprintEnabled"><span>启用站点级确定性虚拟指纹</span></label>
+        <label class="checkbox-label"><input type="checkbox" id="fpCanvasNoise"><span>Canvas 边缘确定性微扰动</span></label><label class="checkbox-label"><input type="checkbox" id="fpWebglNoise"><span>WebGL 像素回读隔离</span></label><label class="checkbox-label"><input type="checkbox" id="fpAudioNoise"><span>AudioContext 声学微偏置</span></label><label class="checkbox-label"><input type="checkbox" id="fpHardwareSpoof"><span>CPU / 内存分桶与媒体设备隔离</span></label>
+        <p id="fpSeedPreview" class="hint"></p><button id="rotateSeedBtn" class="btn-secondary">🔄 换新虚拟指纹身份</button><hr>
+        <label class="checkbox-label"><input type="checkbox" id="canvasEnabled"><span>启用字体反检测</span></label><div class="hint">隐藏已安装的中文字体，防止被 Canvas 指纹检测识别</div><button id="resetFonts" class="btn-secondary">更新到最新字体列表</button>
       </div>
     </section>
 

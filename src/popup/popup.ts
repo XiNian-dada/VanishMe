@@ -5,6 +5,8 @@ import { DEFAULT_CONFIG } from '../shared/defaults';
 import type { PrivacyConfig, GeolocationHistory } from '../shared/types';
 
 import { matchDomain, normalizeDomain, isSiteEnabled, normalizeDomainList } from '../shared/domain-matcher';
+import { populateSharedConfig, readSharedConfig, applyGeoIPToForm } from '../shared/config-form';
+import { rotateFingerprintSeed } from '../shared/storage';
 
 // DOM elements
 const globalEnabledEl = document.getElementById('globalEnabled') as HTMLInputElement;
@@ -137,6 +139,10 @@ async function loadConfig() {
 
   // Canvas
   canvasEnabledEl.checked = currentConfig.canvas.enabled;
+  populateSharedConfig(currentConfig);
+  void chrome.runtime?.sendMessage?.({ type: 'vm-proxy-status' })?.then((status: any) => {
+    if (status?.controllable === false && status?.levelOfControl === 'controlled_by_other_extensions') document.getElementById('proxyStatusHint')!.textContent = '另一个代理扩展当前正在控制代理设置。';
+  })?.catch?.(() => {});
   renderDomainActions();
 }
 
@@ -181,19 +187,19 @@ async function saveForm() {
     const acc = parseFloat(accuracyEl.value);
     const utcOffsetHours = parseFloat(utcOffsetEl.value);
 
-    if (lat < -90 || lat > 90) {
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
       alert('纬度必须在 -90 到 90 之间');
       return;
     }
-    if (lon < -180 || lon > 180) {
+    if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
       alert('经度必须在 -180 到 180 之间');
       return;
     }
-    if (acc <= 0) {
+    if (!Number.isFinite(acc) || acc <= 0) {
       alert('精度必须大于 0');
       return;
     }
-    if (utcOffsetHours < -12 || utcOffsetHours > 14) {
+    if (!Number.isFinite(utcOffsetHours) || utcOffsetHours < -12 || utcOffsetHours > 14) {
       alert('UTC 偏移必须在 -12 到 +14 小时之间');
       return;
     }
@@ -230,6 +236,7 @@ async function saveForm() {
     currentConfig.webrtc.policy = webrtcPolicyEl.value as any;
 
     currentConfig.canvas.enabled = canvasEnabledEl.checked;
+    currentConfig = readSharedConfig(currentConfig);
 
     await saveConfigChanges(savedConfig, currentConfig);
     savedConfig = structuredClone(currentConfig);
@@ -242,7 +249,7 @@ async function saveForm() {
     // Don't auto-reload - let user refresh manually or close popup
   } catch (error) {
     console.error('Failed to save config:', error);
-    alert('保存配置失败');
+    alert(error instanceof Error ? error.message : '保存配置失败');
   }
 }
 
@@ -387,56 +394,7 @@ async function handleGetFromIP() {
     getFromIPBtn.disabled = true;
     getFromIPBtn.textContent = '获取中...';
 
-    // Use ipwhois.app API (free, no API key required)
-    const response = await fetch('https://ipwhois.app/json/');
-    if (!response.ok) {
-      throw new Error('Failed to fetch IP info');
-    }
-
-    const data = await response.json();
-
-    if (!data.success || !data.latitude || !data.longitude) {
-      throw new Error('No location data in response');
-    }
-
-    // 1. Fill geolocation
-    latitudeEl.value = data.latitude.toString();
-    longitudeEl.value = data.longitude.toString();
-    geolocationEnabledEl.checked = true;
-
-    // 2. Fill timezone
-    if (data.timezone) {
-      timezoneEl.value = data.timezone;
-      timezoneEnabledEl.checked = true;
-
-      // Calculate offset from timezone_gmtOffset (in seconds)
-      // timezone_gmtOffset = -25200 (LA, UTC-7) -> -25200 / 3600 = -7
-      const utcOffsetHours = data.timezone_gmtOffset / 3600;
-      utcOffsetEl.value = utcOffsetHours.toString();
-    }
-
-    // 3. Fill language based on country code
-    if (data.country_code) {
-      const languageMap: Record<string, { language: string; languages: string[]; acceptLanguage: string }> = {
-        'US': { language: 'en-US', languages: ['en-US', 'en'], acceptLanguage: 'en-US,en;q=0.9' },
-        'GB': { language: 'en-GB', languages: ['en-GB', 'en'], acceptLanguage: 'en-GB,en;q=0.9' },
-        'CN': { language: 'zh-CN', languages: ['zh-CN', 'zh'], acceptLanguage: 'zh-CN,zh;q=0.9' },
-        'JP': { language: 'ja-JP', languages: ['ja-JP', 'ja'], acceptLanguage: 'ja-JP,ja;q=0.9' },
-        'KR': { language: 'ko-KR', languages: ['ko-KR', 'ko'], acceptLanguage: 'ko-KR,ko;q=0.9' },
-        'DE': { language: 'de-DE', languages: ['de-DE', 'de'], acceptLanguage: 'de-DE,de;q=0.9' },
-        'FR': { language: 'fr-FR', languages: ['fr-FR', 'fr'], acceptLanguage: 'fr-FR,fr;q=0.9' },
-        'SG': { language: 'en-SG', languages: ['en-SG', 'en'], acceptLanguage: 'en-SG,en;q=0.9' },
-        'TW': { language: 'zh-TW', languages: ['zh-TW', 'zh'], acceptLanguage: 'zh-TW,zh;q=0.9' },
-        'HK': { language: 'zh-HK', languages: ['zh-HK', 'zh'], acceptLanguage: 'zh-HK,zh;q=0.9' },
-      };
-
-      const langConfig = languageMap[data.country_code] || { language: 'en-US', languages: ['en-US', 'en'], acceptLanguage: 'en-US,en;q=0.9' };
-      languageEl.value = langConfig.language;
-      languagesEl.value = langConfig.languages.join(', ');
-      acceptLanguageEl.value = langConfig.acceptLanguage;
-      languageEnabledEl.checked = true;
-    }
-
+    await applyGeoIPToForm();
     // 4. Auto-save and reload
     await saveChanges();
 
@@ -449,6 +407,35 @@ async function handleGetFromIP() {
     getFromIPBtn.disabled = false;
     getFromIPBtn.textContent = '从 IP 自动配置';
   }
+}
+
+async function handleProxyMessage(type: 'vm-detect-proxy' | 'vm-test-proxy') {
+  const hint = document.getElementById('proxyStatusHint')!;
+  const detect = document.getElementById('detectProxyBtn') as HTMLButtonElement;
+  detect.disabled = true; hint.textContent = '正在检测本机代理并同步出口环境…';
+  try {
+    const message = type === 'vm-detect-proxy'
+      ? { type, preferredHost: (document.getElementById('proxyHost') as HTMLInputElement).value, preferredPort: Number((document.getElementById('proxyPort') as HTMLInputElement).value), preferredProtocol: (document.getElementById('proxyProtocol') as HTMLSelectElement).value, scope: (document.getElementById('proxyScope') as HTMLSelectElement).value }
+      : { type, protocol: (document.getElementById('proxyProtocol') as HTMLSelectElement).value, host: (document.getElementById('proxyHost') as HTMLInputElement).value, port: Number((document.getElementById('proxyPort') as HTMLInputElement).value), syncGeo: true };
+    const result = await chrome.runtime?.sendMessage?.(message);
+    if (!result?.success) throw new Error(result?.error || '未能连接本机代理');
+    await loadConfig();
+    hint.textContent = result.proxy ? `已连接 ${result.proxy.protocol.toUpperCase()} ${result.proxy.host}:${result.proxy.port}${result.ip ? ` · 出口 ${result.ip} (${result.countryCode || ''} / ${result.timezone || ''})` : ''}` : `代理连通 · 出口 ${result.ip || ''} (${result.countryCode || ''} / ${result.timezone || ''})`;
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id && /^https?:/.test(tab.url || '')) await chrome.tabs.reload(tab.id);
+  } catch (error) { hint.textContent = error instanceof Error ? error.message : '代理检测失败'; }
+  finally { detect.disabled = false; }
+}
+
+document.getElementById('detectProxyBtn')?.addEventListener('click', () => void handleProxyMessage('vm-detect-proxy'));
+document.getElementById('testProxyBtn')?.addEventListener('click', () => void handleProxyMessage('vm-test-proxy'));
+document.getElementById('rotateSeedBtn')?.addEventListener('click', async () => { await rotateFingerprintSeed(); currentConfig = await getConfig(); savedConfig.fingerprint = structuredClone(currentConfig.fingerprint); populateSharedConfig(currentConfig); showAutoSaveToast(); const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); if (tab?.id && /^https?:/.test(tab.url || '')) await chrome.tabs.reload(tab.id); });
+
+for (const id of ['proxyEnabled', 'proxyScope', 'proxyProtocol', 'fingerprintEnabled', 'fpCanvasNoise', 'fpWebglNoise', 'fpAudioNoise', 'fpHardwareSpoof']) {
+  document.getElementById(id)?.addEventListener('change', () => saveChanges());
+}
+for (const id of ['proxyHost', 'proxyPort']) {
+  document.getElementById(id)?.addEventListener('blur', () => saveChanges());
 }
 
 async function handleResetFonts() {

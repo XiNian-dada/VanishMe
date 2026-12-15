@@ -118,6 +118,20 @@
     </section>
 
     <section class="config-section">
+      <details open><summary>本机代理与自动检测</summary><div class="config-content">
+        <label class="checkbox-label"><input type="checkbox" id="proxyEnabled"><span>启用本机代理接管</span></label>
+        <select id="proxyScope" class="input"><option value="rules">按匹配模式与名单分流 (推荐)</option><option value="global">全局接管所有网页流量</option></select>
+        <div class="proxy-row"><select id="proxyProtocol" class="input"><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select><input id="proxyHost" class="input" placeholder="127.0.0.1"><input id="proxyPort" class="input" type="number" min="1" max="65535" placeholder="7890"></div>
+        <div class="site-actions"><button id="detectProxyBtn" class="btn-primary">🔍 自动检测代理并同步 IP</button><button id="testProxyBtn" class="btn-secondary">测试当前端口</button></div><p id="proxyStatusHint" class="hint" aria-live="polite"></p>
+      </div></details>
+      <details><summary>虚拟浏览器指纹 (防跨站关联)</summary><div class="config-content">
+        <label class="checkbox-label"><input type="checkbox" id="fingerprintEnabled"><span>启用站点级确定性虚拟指纹</span></label>
+        <label class="checkbox-label"><input type="checkbox" id="fpCanvasNoise"><span>Canvas 边缘确定性微扰动</span></label><label class="checkbox-label"><input type="checkbox" id="fpWebglNoise"><span>WebGL 像素回读隔离</span></label><label class="checkbox-label"><input type="checkbox" id="fpAudioNoise"><span>AudioContext 声学微偏置</span></label><label class="checkbox-label"><input type="checkbox" id="fpHardwareSpoof"><span>CPU / 内存分桶与媒体设备隔离</span></label>
+        <p id="fpSeedPreview" class="hint"></p><button id="rotateSeedBtn" class="btn-secondary">🔄 换新虚拟指纹身份</button>
+      </div></details>
+    </section>
+
+    <section class="config-section">
       <details open>
         <summary>地理位置</summary>
         <div class="config-content">
