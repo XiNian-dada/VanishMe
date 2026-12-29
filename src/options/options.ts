@@ -4,6 +4,7 @@ import { getConfig, setConfig, resetConfig, applyProfile, saveConfigChanges } fr
 import { DEFAULT_CONFIG, DEFAULT_PROFILES } from '../shared/defaults';
 import type { PrivacyConfig, Profile } from '../shared/types';
 import { populateSharedConfig, readSharedConfig, applyGeoIPToForm } from '../shared/config-form';
+import { ipLookupMessage } from '../shared/geo-ip';
 import { rotateFingerprintSeed } from '../shared/storage';
 
 let currentConfig: PrivacyConfig;
@@ -347,25 +348,24 @@ function deleteSiteRule(hostname: string) {
 }
 
 async function handleGetFromIP() {
+  const label = getFromIPBtn.textContent;
   try {
     getFromIPBtn.disabled = true;
     getFromIPBtn.textContent = '获取中...';
 
     const data = await applyGeoIPToForm();
-    // 4. Auto-save
-    await saveSettings();
-
-    alert(`已从 IP 获取并保存配置：${data.city}, ${data.country}`);
+    const place = [data.city, data.country].filter(Boolean).join(', ');
+    await saveSettings(place ? '已从 IP 获取并保存配置：' + place : '已从 IP 获取并保存配置');
   } catch (error) {
     console.error('Failed to get config from IP:', error);
-    alert('从 IP 获取配置失败，请手动输入或稍后重试');
+    alert(ipLookupMessage(error));
   } finally {
     getFromIPBtn.disabled = false;
-    getFromIPBtn.textContent = '🌐 从 IP 自动配置（地理位置 + 时区 + 语言）';
+    getFromIPBtn.textContent = label;
   }
 }
 
-async function saveSettings() {
+async function saveSettings(successMessage = '设置已保存') {
   try {
     // Parse domain list
     const domainListArray = normalizeDomainList(domainListEl.value.split('\n'));
@@ -431,7 +431,7 @@ async function saveSettings() {
     await saveConfigChanges(savedConfig, currentConfig);
     savedConfig = structuredClone(currentConfig);
     domainListEl.value = currentConfig.domainList.join('\n');
-    alert('设置已保存');
+    alert(successMessage);
   } catch (error) {
     console.error('Failed to save config:', error);
     alert(error instanceof Error ? error.message : '保存配置失败');
@@ -504,7 +504,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
 });
 
 // Event listeners
-saveBtn.addEventListener('click', saveSettings);
+saveBtn.addEventListener('click', () => saveSettings());
 saveAsCustomBtn.addEventListener('click', openSaveAsCustomModal);
 confirmSaveProfileBtn.addEventListener('click', handleSaveAsCustom);
 cancelSaveProfileBtn.addEventListener('click', closeSaveAsCustomModal);

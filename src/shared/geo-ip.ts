@@ -16,10 +16,38 @@ export function countryToLanguageConfig(countryCode: string): { language: string
   return { language, languages: [language, baseLanguage], acceptLanguage: `${language},${baseLanguage};q=0.9` };
 }
 
+// Retry-After accepts integer seconds or an HTTP date. Date.parse alone also
+// accepts fragments such as "1.5" and "-1", which are not valid delays.
+function retryDeadline(header: string | null | undefined): number | undefined {
+  const value = header?.trim();
+  if (!value) return;
+  const now = Date.now();
+  if (/^\d+$/.test(value)) {
+    const until = now + Number(value) * 1000;
+    if (until > now && until <= 8.64e15) return until;
+  } else if (/^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)) {
+    const until = Date.parse(value);
+    if (until > now && new Date(until).toUTCString() === value) return until;
+  }
+}
+
+export class IPRateLimitError extends Error {
+  constructor(readonly retryAt?: number) {
+    const seconds = retryAt && Math.ceil((retryAt - Date.now()) / 1000);
+    const retry = seconds && seconds > 0 ? `建议 ${seconds} 秒后重试` : '请稍后重试';
+    super(`IP 查询服务已限流（HTTP 429），${retry}或手动配置。`);
+  }
+}
+
+export function ipLookupMessage(error: unknown): string {
+  return error instanceof IPRateLimitError ? error.message : '从 IP 获取配置失败，请手动输入或稍后重试';
+}
+
 export async function fetchJsonWithTimeout(url: string, controller: AbortController, timeoutMs = 15000) {
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, { cache: 'no-store', signal: controller.signal });
+    if (response.status === 429) throw new IPRateLimitError(retryDeadline(response.headers?.get('Retry-After')));
     if (!response.ok) throw new Error(`IP lookup failed: ${response.status}`);
     return await response.json();
   } finally {

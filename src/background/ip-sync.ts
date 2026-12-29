@@ -1,11 +1,20 @@
 import { getConfig } from '../shared/storage';
 import type { PrivacyConfig } from '../shared/types';
-import { fetchJsonWithTimeout as fetchJson, isValidGeoIPData, applyGeoIPToConfig } from '../shared/geo-ip';
+import { fetchJsonWithTimeout as fetchJson, isValidGeoIPData, applyGeoIPToConfig, IPRateLimitError } from '../shared/geo-ip';
 
 const ALARM_NAME = 'vanishme-check-exit-ip';
 const LAST_IP_KEY = 'vanishme_last_synced_ip';
 const IP_API = 'https://ipwhois.app/json/';
+const RETRY_KEY = 'vanishme_ip_sync_retry';
+const PERIOD_MINUTES = 5;
+type RetryState = { until: number; backoffMinutes: number };
+let pendingRetry: RetryState | undefined;
 
+async function readRetry(): Promise<RetryState | undefined> {
+  if (pendingRetry) return pendingRetry;
+  const stored = (await chrome.storage.local.get(RETRY_KEY))[RETRY_KEY];
+  if (Number.isSafeInteger(stored?.until) && [10, 20, 40, 60].includes(stored.backoffMinutes)) return stored;
+}
 
 let activeCheck: AbortController | null = null;
 let alarmUpdate = Promise.resolve();
@@ -20,15 +29,22 @@ export async function checkExitIP(): Promise<void> {
   if (activeCheck) return;
   const controller = new AbortController();
   activeCheck = controller;
+  let retry: RetryState | undefined;
   try {
     if (!isSyncEnabled(await getConfig()) || controller.signal.aborted) return;
+    retry = await readRetry();
+    if (controller.signal.aborted || (retry && retry.until > Date.now())) return;
     const { ip } = await fetchJson(`${IP_API}?objects=ip`, controller);
     if (typeof ip !== 'string' || !ip.trim()) {
       throw new Error('IP lookup returned no IP');
     }
 
     const stored = await chrome.storage.local.get(LAST_IP_KEY);
-    if (stored[LAST_IP_KEY] === ip || controller.signal.aborted) return;
+    if (controller.signal.aborted) return;
+    if (stored[LAST_IP_KEY] === ip) {
+      if (retry) await clearRetry();
+      return;
+    }
 
     // 仅 IP 变化（含首次检测）时查询地区，并指定该 IP，避免两次请求出口不一致。
     const data = await fetchJson(`${IP_API}${encodeURIComponent(ip)}`, controller);
@@ -46,13 +62,30 @@ export async function checkExitIP(): Promise<void> {
       bpg_config: updated,
       [LAST_IP_KEY]: ip
     });
+    if (retry && !controller.signal.aborted) await clearRetry();
   } catch (error) {
     if (!controller.signal.aborted) {
+      if (error instanceof IPRateLimitError) {
+        const backoffMinutes = Math.min(60, 2 * (retry?.backoffMinutes ?? PERIOD_MINUTES));
+        const until = error.retryAt ?? Date.now() + backoffMinutes * 60_000;
+        pendingRetry = { until, backoffMinutes };
+        try {
+          await chrome.storage.local.set({ [RETRY_KEY]: pendingRetry });
+        } catch (storageError) {
+          console.warn('Failed to persist IP retry deadline:', storageError);
+        }
+        await ensureIPCheckAlarm().catch(e => console.error('Failed to defer IP check:', e));
+      }
       console.warn('Automatic IP sync failed; keeping existing config:', error);
     }
   } finally {
     if (activeCheck === controller) activeCheck = null;
   }
+}
+
+async function clearRetry() {
+  pendingRetry = undefined;
+  await chrome.storage.local.remove(RETRY_KEY);
 }
 
 export function ensureIPCheckAlarm(): Promise<void> {
@@ -62,9 +95,15 @@ export function ensureIPCheckAlarm(): Promise<void> {
       await chrome.alarms.clear(ALARM_NAME);
       return;
     }
+    const retry = await readRetry();
     const alarm = await chrome.alarms.get(ALARM_NAME);
-    if (!alarm || alarm.periodInMinutes !== 5) {
-      await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 5 });
+    // Delay the first tick only. A timeout or 503 on that tick must not stop syncing.
+    if (retry && retry.until > Date.now()) {
+      if (alarm?.scheduledTime !== retry.until || alarm.periodInMinutes !== PERIOD_MINUTES) {
+        await chrome.alarms.create(ALARM_NAME, { when: retry.until, periodInMinutes: PERIOD_MINUTES });
+      }
+    } else if (!alarm || alarm.periodInMinutes !== PERIOD_MINUTES) {
+      await chrome.alarms.create(ALARM_NAME, { periodInMinutes: PERIOD_MINUTES });
     }
   });
   return alarmUpdate;

@@ -29,6 +29,7 @@ function deferred() {
 // Load the real TypeScript modules in a fresh context for each test. Only Chrome
 // APIs and the IP service are replaced; config merging and sync logic run as shipped.
 function setup(overrides = {}, storedIP) {
+  let now = Date.UTC(2026, 11, 29, 12);
   const data = {};
   const requests = [];
   const writes = [];
@@ -73,6 +74,7 @@ function setup(overrides = {}, storedIP) {
     }
   };
   const context = vm.createContext({
+    Date: class extends Date { static now() { return now; } },
     chrome, AbortController, Intl, clearTimeout,
     setTimeout: (fn, delay) => { timeouts.push(fn); return setTimeout(fn, delay); },
     console: { warn: (...args) => errors.push(args), error: (...args) => errors.push(args) },
@@ -100,6 +102,7 @@ function setup(overrides = {}, storedIP) {
   const sync = load(resolve(root, 'src/background/ip-sync.ts'));
   return {
     ...sync, data, requests, writes, alarms, alarmCreates, errors,
+    now: () => now, advance(ms) { now += ms; },
     storage: load(resolve(root, 'src/shared/storage.ts')),
     setFetch: fn => { fetchImpl = fn; },
     failWrites: value => { failWrite = value; },
@@ -327,4 +330,107 @@ test('disabling during alarm creation clears the late-created alarm', async () =
   assert.equal(h.alarmCreates.length, 1);
   assert.equal(h.alarms.size, 0);
   assert.equal(h.requests.length, 0);
+});
+
+const limited = value => new Response('not JSON', {
+  status: 429, headers: value === undefined ? {} : { 'Retry-After': value }
+});
+const minute = 60_000;
+for (const phase of ['ip', 'region']) {
+  test('429 during ' + phase + ' respects Retry-After across worker restarts and resumes on time', async () => {
+    const h = setup({ autoIPSync: true }, '203.0.113.1');
+    const before = clone(h.data.bpg_config);
+    const delay = 75 * minute;
+    const when = h.now() + delay;
+    h.setFetch(url => phase === 'region' && url.includes('?objects=ip') ? response({ ip: exitIP })
+      : limited(phase === 'region' ? new Date(when).toUTCString() : '4500'));
+    await h.ensureIPCheckAlarm();
+    await h.checkExitIP();
+    assert.equal(h.alarms.get(alarmName).when, when);
+    assert.deepEqual(h.data.bpg_config, before);
+    assert.equal(h.data[lastIPKey], '203.0.113.1');
+    const resumed = setup();
+    Object.assign(resumed.data, clone(h.data));
+    await resumed.ensureIPCheckAlarm();
+    assert.equal(resumed.alarms.get(alarmName).when, when);
+    resumed.advance(delay - 1);
+    await resumed.checkExitIP();
+    await resumed.fireAlarm();
+    assert.equal(resumed.requests.length, 0);
+    resumed.advance(1);
+    await resumed.fireAlarm();
+    assert.equal(resumed.requests.length, 2);
+    assert.equal(resumed.data[lastIPKey], exitIP);
+    assert.equal(resumed.alarms.get(alarmName).periodInMinutes, 5);
+  });
+}
+
+test('missing, malformed and past Retry-After back off, cap and reset on unchanged IP', async () => {
+  const h = setup({ autoIPSync: true }, exitIP);
+  for (const [header, minutes] of [[undefined, 10], ['-1', 20], ['1.5', 40], ['9'.repeat(100), 60],
+    [new Date(h.now() - minute).toUTCString(), 60], ['tomorrow', 60]]) {
+    h.setFetch(() => limited(header));
+    await h.checkExitIP();
+    assert.equal(h.alarms.get(alarmName)?.when, h.now() + minutes * minute);
+    h.advance(minutes * minute);
+  }
+  h.setFetch(() => response({ ip: exitIP }));
+  await h.checkExitIP();
+  h.setFetch(() => limited());
+  await h.checkExitIP();
+  assert.equal(h.alarms.get(alarmName).when, h.now() + 10 * minute);
+});
+
+test('disable removes the alarm, re-enable respects the cooldown, delayed 429 cannot rearm after disable', async () => {
+  const h = setup({ autoIPSync: true });
+  h.setFetch(() => limited('120'));
+  await h.checkExitIP();
+  await h.update({ autoIPSync: false });
+  assert.equal(h.alarms.size, 0);
+  await h.update({ autoIPSync: true });
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.alarms.get(alarmName).when, h.now() + 120000);
+  h.advance(120000);
+  const pending = deferred();
+  h.setFetch(() => pending.promise);
+  const checking = h.checkExitIP();
+  await drain();
+  await h.update({ autoIPSync: false });
+  pending.resolve(limited('900'));
+  await checking;
+  assert.equal(h.alarms.size, 0);
+  assert.equal(h.requests.length, 2);
+});
+
+test('a failed cooldown write still delays the alarm and suppresses repeats in this worker', async () => {
+  const h = setup({ autoIPSync: true }, exitIP);
+  const before = clone(h.data.bpg_config);
+  h.failWrites(true);
+  h.setFetch(() => limited('700'));
+  await h.checkExitIP();
+  await h.fireAlarm();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.alarms.get(alarmName).when, h.now() + 700000);
+  assert.deepEqual(h.data.bpg_config, before);
+  assert.equal(h.data[lastIPKey], exitIP);
+});
+
+test('503 at the retry deadline retains regular checks and a successful region update resets backoff', async () => {
+  const h = setup({ autoIPSync: true });
+  h.setFetch(() => limited('0'));
+  await h.checkExitIP();
+  assert.equal(h.alarms.get(alarmName).when, h.now() + 10 * minute);
+  h.advance(10 * minute);
+  h.setFetch(() => new Response('', { status: 503 }));
+  await h.fireAlarm();
+  assert.equal(h.alarms.get(alarmName).periodInMinutes, 5);
+  assert.equal(h.data[lastIPKey], undefined);
+  h.advance(5 * minute);
+  h.setFetch(url => response(url.includes('?objects=ip') ? { ip: exitIP } : location));
+  await h.fireAlarm();
+  assert.equal(h.data[lastIPKey], exitIP);
+  h.advance(5 * minute);
+  h.setFetch(() => limited());
+  await h.fireAlarm();
+  assert.equal(h.alarms.get(alarmName).when, h.now() + 10 * minute);
 });

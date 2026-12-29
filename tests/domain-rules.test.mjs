@@ -15,6 +15,7 @@ function setup(overrides = {}, url = 'https://example.com/page', URLClass = URL)
   let stored;
   let rules = [];
   let confirmResult = true;
+  const alerts = [];
   const confirmations = [];
   const reloads = [];
   const messages = [];
@@ -57,9 +58,9 @@ function setup(overrides = {}, url = 'https://example.com/page', URLClass = URL)
     setTimeout() { return 1; }, close() {}
   };
   const context = vm.createContext({
-    chrome, window, URL: URLClass, console, structuredClone, clearTimeout() {},
+    chrome, window, URL: URLClass, console, structuredClone, AbortController, setTimeout, clearTimeout,
     document: { getElementById: node, querySelectorAll: () => [], createElement: makeNode },
-    alert() {}, confirm(message) { confirmations.push(message); return confirmResult; }
+    alert(message) { alerts.push(message); }, confirm(message) { confirmations.push(message); return confirmResult; }
   });
   const modules = new Map();
   function load(path) {
@@ -83,7 +84,8 @@ function setup(overrides = {}, url = 'https://example.com/page', URLClass = URL)
   const matcher = load(resolve(root, 'src/shared/domain-matcher.ts'));
   const dnr = load(resolve(root, 'src/background/dnr.ts'));
   return {
-    storage, matcher, dnr, load, node, window, listeners, messages, reloads, confirmations,
+    storage, matcher, dnr, load, node, window, listeners, messages, reloads, confirmations, alerts,
+    setFetch(fn) { context.fetch = fn; },
     config: () => structuredClone(stored), rules: () => rules,
     setConfirm: result => { confirmResult = result; },
     async popup() {
@@ -362,4 +364,48 @@ test('URL 编码星号时仍保留通配符，两个页面能显示并保存已�
   assert.equal(env.node('domainList').value, '*.example.com');
   await options.saveSettings();
   assert.deepEqual(env.config().domainList, ['*.example.com']);
+});
+
+for (const page of ['popup', 'options']) {
+  test(page + ' reports 429 without saving or overwriting edits, and restores the button', async () => {
+    const env = setup();
+    const ui = env.load(resolve(root, 'src', page, page + '.ts'));
+    await ui.loadConfig();
+    const before = env.config();
+    const button = env.node('getFromIP');
+    button.textContent = '🌐 从 IP 自动配置';
+    env.node('latitude').value = '17.1';
+    const requests = [];
+    env.setFetch(async url => {
+      requests.push(url);
+      return new Response('not JSON', { status: 429, headers: { 'Retry-After': '75' } });
+    });
+    const pending = button.events.click();
+    assert.equal(button.disabled, true);
+    await pending;
+    assert.deepEqual(requests, ['https://ipwhois.app/json/']);
+    assert.match(env.alerts[0], /限流.*75 秒.*手动/);
+    assert.equal(env.alerts.length, 1);
+    assert.equal(env.node('latitude').value, '17.1');
+    assert.deepEqual(env.config(), before);
+    assert.equal(button.disabled, false);
+    assert.equal(button.textContent, '🌐 从 IP 自动配置');
+    env.setFetch(async () => new Response('', { status: 503 }));
+    await button.events.click();
+    assert.doesNotMatch(env.alerts[1], /限流/);
+    assert.deepEqual(env.config(), before);
+  });
+}
+
+test('options reports a failed save only once, without an IP success alert', async () => {
+  const env = setup();
+  const ui = env.load(resolve(root, 'src/options/options.ts'));
+  await ui.loadConfig();
+  const before = env.config();
+  env.node('accuracy').value = '-1';
+  env.setFetch(async () => Response.json({ success: true, ip: '203.0.113.8', country_code: 'JP', latitude: 35,
+    longitude: 139, timezone: 'Asia/Tokyo', timezone_gmtOffset: 32400 }));
+  await env.node('getFromIP').events.click();
+  assert.deepEqual(env.config(), before);
+  assert.deepEqual(env.alerts, ['精度必须大于 0']);
 });

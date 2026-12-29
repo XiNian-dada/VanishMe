@@ -6,6 +6,7 @@ import type { PrivacyConfig, GeolocationHistory } from '../shared/types';
 
 import { matchDomain, normalizeDomain, isSiteEnabled, normalizeDomainList } from '../shared/domain-matcher';
 import { populateSharedConfig, readSharedConfig, applyGeoIPToForm } from '../shared/config-form';
+import { ipLookupMessage } from '../shared/geo-ip';
 import { rotateFingerprintSeed } from '../shared/storage';
 
 // DOM elements
@@ -390,22 +391,19 @@ async function handleReset() {
 }
 
 async function handleGetFromIP() {
+  const label = getFromIPBtn.textContent;
   try {
     getFromIPBtn.disabled = true;
     getFromIPBtn.textContent = '获取中...';
 
     await applyGeoIPToForm();
-    // 4. Auto-save and reload
     await saveChanges();
-
-    // Show success message (saveChanges will close the popup, so this won't be seen)
-    // But if there's an error in saveChanges, at least the form is filled
   } catch (error) {
     console.error('Failed to get config from IP:', error);
-    alert('从 IP 获取配置失败，请手动输入或稍后重试');
+    alert(ipLookupMessage(error));
   } finally {
     getFromIPBtn.disabled = false;
-    getFromIPBtn.textContent = '从 IP 自动配置';
+    getFromIPBtn.textContent = label;
   }
 }
 
