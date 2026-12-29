@@ -145,6 +145,35 @@ test('service worker routes detect and test messages asynchronously', async () =
   assert.deepEqual(await send({ type: 'vm-test-proxy', port: 7890 }), { success: true, args: { type: 'vm-test-proxy', port: 7890 } });
 });
 
+test('proxy probes preserve existing routes for unrelated sites', async () => {
+  const env = setup({ overrides: {
+    globalEnabled: true, matchMode: 'whitelist', domainList: ['private.example'],
+    proxy: { enabled: true, host: 'saved.proxy', port: 9443, scope: 'rules' }
+  }, fetchImpl: async (_url, _options, settings) => {
+    const pac = settings?.value?.pacScript?.data || '';
+    assert.equal(evaluatePac(pac, 'ipwhois.app'), 'PROXY 127.0.0.1:8081');
+    assert.equal(evaluatePac(pac, 'private.example'), 'PROXY saved.proxy:9443');
+    assert.equal(evaluatePac(pac, 'ordinary.example'), 'DIRECT');
+    return { ok: true, json: async () => clone(location) };
+  } });
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  const result = await proxy.testConfiguredProxy({ protocol: 'http', host: '127.0.0.1', port: 8081 });
+  assert.equal(result.success, true);
+});
+
+test('proxy probes route only lookup hosts when the saved proxy is disabled', async () => {
+  const env = setup({ overrides: { globalEnabled: false, proxy: { enabled: false, host: 'saved.proxy', port: 9443, scope: 'global' } },
+    fetchImpl: async (_url, _options, settings) => {
+      const pac = settings?.value?.pacScript?.data || '';
+      assert.equal(evaluatePac(pac, 'ipwhois.app'), 'PROXY 127.0.0.1:8081');
+      assert.equal(evaluatePac(pac, 'ordinary.example'), 'DIRECT');
+      return { ok: true, json: async () => clone(location) };
+    } });
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  const result = await proxy.testConfiguredProxy({ protocol: 'http', host: '127.0.0.1', port: 8081 });
+  assert.equal(result.success, true);
+});
+
 test('a rate-limited proxy check stops immediately and restores the existing route', async () => {
   const env = setup({ overrides: { ipProvider: 'ipwho.is', proxy: { enabled: true, port: 8080, scope: 'global' } },
     fetchImpl: async () => new Response('', { status: 429, headers: { 'Retry-After': '120' } }) });

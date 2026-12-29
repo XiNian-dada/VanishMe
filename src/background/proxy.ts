@@ -104,8 +104,10 @@ export function formatPacProxyToken(protocol: ProxyProtocol, host: string, port:
   return protocol === 'http' ? `PROXY ${endpoint}` : `SOCKS5 ${endpoint}; SOCKS ${endpoint}`;
 }
 
-export function buildProxyPacScript(config: PrivacyConfig): string {
+export function buildProxyPacScript(config: PrivacyConfig, probeToken?: string): string {
   const proxyToken = formatPacProxyToken(config.proxy.protocol, config.proxy.host, config.proxy.port);
+  const probeRoute = JSON.stringify(probeToken ?? proxyToken);
+  const disabledProbeRoute = probeToken && (!config.globalEnabled || !config.proxy?.enabled) ? "return 'DIRECT';" : '';
   const patterns = normalizeDomainList(config.domainList).map(domainPatternSource);
   const challenges = SECURITY_CHALLENGE_DOMAINS;
   const probes = IP_PROBE_HOSTS;
@@ -115,7 +117,8 @@ export function buildProxyPacScript(config: PrivacyConfig): string {
   return `var proxyToken=${JSON.stringify(proxyToken)};var proxyScope=${JSON.stringify(proxyScope)};var patterns=${JSON.stringify(patterns)};var challenges=${JSON.stringify(challenges)};var probes=${JSON.stringify(probes)};var siteRules=${JSON.stringify(siteRules)};var matchMode=${JSON.stringify(matchMode)};\n` +
     `function FindProxyForURL(url,host){host=String(host||'').toLowerCase().replace(/\\.$/,'');` +
     `if(host==='localhost'||host==='::1'||host==='[::1]'||/^127\\./.test(host)||/(^|\\.)local$/.test(host)||/^10\\./.test(host)||/^192\\.168\\./.test(host)||/^172\\.(1[6-9]|2[0-9]|3[01])\\./.test(host)||isPlainHostName(host))return 'DIRECT';` +
-    `if(probes.some(function(d){return host===d||host.slice(-(d.length+1))==='.'+d;}))return proxyToken;` +
+    `if(probes.some(function(d){return host===d||host.slice(-(d.length+1))==='.'+d;}))return ${probeRoute};` +
+    disabledProbeRoute +
     `if(proxyScope==='global')return proxyToken;` +
     `if(Object.prototype.hasOwnProperty.call(siteRules,host)){var rule=siteRules[host];return (typeof rule==='object'?rule.enabled:rule)?proxyToken:'DIRECT';}` +
     `if(matchMode==='global')return proxyToken;` +
@@ -194,13 +197,14 @@ type Candidate = { protocol: ProxyProtocol; host: string; port: number };
 export async function probeGeoIPThroughCandidate(candidate: Candidate, timeoutMs = 2500, provider: IPProvider = 'ipwhois.app'): Promise<GeoIPData> {
   if (!isValidProxyPort(candidate.port)) throw new Error('Invalid proxy port');
   const token = formatPacProxyToken(candidate.protocol, candidate.host, candidate.port);
-  const hosts = JSON.stringify(IP_PROBE_HOSTS);
-  const pac = `var hosts=${hosts};var token=${JSON.stringify(token)};function FindProxyForURL(url,host){host=String(host||'').toLowerCase().replace(/\\.$/,'');return hosts.some(function(d){return host===d||host.slice(-(d.length+1))==='.'+d;})?token:'DIRECT';}`;
   const firefox = getFirefoxProxy();
   if (firefox) {
     activeFirefoxProbe = candidate;
     syncFirefoxListener();
-  } else await invokeSetting(chrome.proxy.settings.set, { scope: 'regular', value: { mode: 'pac_script', pacScript: { data: pac, mandatory: false } } });
+  } else {
+    const config = await getConfig();
+    await invokeSetting(chrome.proxy.settings.set, { scope: 'regular', value: { mode: 'pac_script', pacScript: { data: buildProxyPacScript(config, token), mandatory: false } } });
+  }
   try {
     return await fetchGeoIP(provider, new AbortController(), timeoutMs);
   } finally {
