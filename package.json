@@ -1,6 +1,6 @@
 {
   "name": "vanishme",
-  "version": "1.2.5",
+  "version": "1.3.0",
   "description": "VanishMe - Browser privacy leak protection and environment consistency management tool",
   "type": "module",
   "scripts": {
@@ -10,8 +10,8 @@
     "build:chrome": "tsc && TARGET_BROWSER=chrome vite build",
     "build:firefox": "tsc && TARGET_BROWSER=firefox vite build",
     "build:all": "npm run build:chrome && npm run build:firefox",
-    "package:firefox": "npm run build:firefox && (cd dist-firefox && zip -r ../VanishMe-firefox-v1.2.5.zip .)",
-    "package": "npm run build && (cd dist && zip -r ../VanishMe-v1.2.5.zip .)",
+    "package:firefox": "npm run build:firefox && (cd dist-firefox && zip -r ../VanishMe-firefox-v1.3.0.zip .)",
+    "package": "npm run build && (cd dist && zip -r ../VanishMe-v1.3.0.zip .)",
     "preview": "vite preview"
   },
   "keywords": [

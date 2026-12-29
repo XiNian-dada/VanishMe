@@ -7,7 +7,7 @@
 ### 基于 Chrome MV3 的浏览器指纹伪装与环境一致性扩展，专克严苛风控与大模型地区封锁
 
 [![Browser: Chromium MV3](https://img.shields.io/badge/Browser-Chrome%20%7C%20Edge%20(MV3)-blue.svg)](https://www.google.com/chrome/)
-[![Version: 1.2.5](https://img.shields.io/badge/Version-1.2.5-brightgreen.svg)](https://github.com/XiNian-dada/VanishMe/releases)
+[![Version: 1.3.0](https://img.shields.io/badge/Version-1.3.0-brightgreen.svg)](https://github.com/XiNian-dada/VanishMe/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [中文说明](#核心概述) | [English Documentation](#overview)
@@ -67,7 +67,7 @@ flowchart TD
 
 ---
 
-## 核心特性 (v1.2.5)
+## 核心特性 (v1.3.0)
 
 - **可选本机代理接管与端口检测**：PAC 名单分流或全局代理，自动探测常见本机端口并同步出口 IP 地区。
 - **站点密钥确定性虚拟指纹**：同站点在重绘间保持稳定，跨站点隔离 Canvas、WebGL、Audio、硬件与媒体设备特征，支持一键轮换种子。
@@ -121,13 +121,14 @@ flowchart TD
 
 ### 方式一：加载预编译包（推荐）
 
-1. 前往 [Releases 发布页面](https://github.com/XiNian-dada/VanishMe/releases) 下载最新版本的 `VanishMe-v1.2.5.zip`。
-2. 解压下载的压缩包，得到 `dist` 目录。
+1. 前往 [Releases 发布页面](https://github.com/XiNian-dada/VanishMe/releases)，下载 Chromium 版 `vanishme-v1.3.0.zip` 或 Firefox 版 `vanishme-firefox-v1.3.0.zip`。
+2. 解压下载的压缩包，找到其中包含 `manifest.json` 的目录。
 3. 打开基于 Chromium 的浏览器，在地址栏输入对应扩展管理地址：
    - **Chrome 浏览器**：`chrome://extensions/`
    - **Edge 浏览器**：`edge://extensions/`
 4. 开启页面右上角的 **“开发者模式”** 开关。
-5. 点击左上角的 **“加载已解压的扩展程序”**，选择刚刚解压得到的 `dist` 文件夹即可完成安装。
+5. 点击左上角的 **“加载已解压的扩展程序”**，选择刚刚解压后包含 `manifest.json` 的文件夹。
+6. Firefox 128+：打开 `about:debugging#/runtime/this-firefox`，选择“临时载入附加组件”，并选中解压目录中的 `manifest.json`。浏览器重启后需要重新载入。
 
 ### 方式二：从源码构建
 
@@ -211,7 +212,7 @@ npm run build
 ### Browser Fingerprint Spoofing & Environment Consistency Extension (MV3)
 
 [![Browser: Chromium MV3](https://img.shields.io/badge/Browser-Chrome%20%7C%20Edge%20(MV3)-blue.svg)](https://www.google.com/chrome/)
-[![Version: 1.2.5](https://img.shields.io/badge/Version-1.2.5-brightgreen.svg)](https://github.com/XiNian-dada/VanishMe/releases)
+[![Version: 1.3.0](https://img.shields.io/badge/Version-1.3.0-brightgreen.svg)](https://github.com/XiNian-dada/VanishMe/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 </div>
@@ -231,7 +232,7 @@ Modern anti-fraud and risk engines evaluate browser fingerprints and runtime env
 > [!IMPORTANT]
 > **Proxy options**: VanishMe continues to work with external clients such as Clash, v2rayN, and Sing-box. Its optional built-in local proxy takeover can route through a detected local port using PAC rule-based split routing or global proxying, and synchronize the exit-IP environment. System-wide TUN or proxy mode is not required.
 
-## Key Features (v1.2.5)
+## Key Features (v1.3.0)
 
 - **Optional Local Proxy Takeover**: PAC rule-based split routing or global proxy mode, one-click detection of common local ports (7890/7897/10808/10809/2080/1080), and exit-IP environment synchronization.
 - **Site-Keyed Deterministic Virtual Fingerprint**: Stable across redraws on one site and unlinkable across sites for Canvas, WebGL, Audio, hardware, and MediaDevices, with one-click seed rotation.
@@ -262,11 +263,12 @@ Modern anti-fraud and risk engines evaluate browser fingerprints and runtime env
 
 ### Method 1: Load Pre-built Extension (Recommended)
 
-1. Download `VanishMe-v1.2.5.zip` from [Releases](https://github.com/XiNian-dada/VanishMe/releases).
-2. Unpack the archive to get the `dist` folder.
+1. Download `vanishme-v1.3.0.zip` for Chromium or `vanishme-firefox-v1.3.0.zip` for Firefox from [Releases](https://github.com/XiNian-dada/VanishMe/releases).
+2. Unpack the archive and locate the folder containing `manifest.json`.
 3. Open `chrome://extensions/` or `edge://extensions/`.
 4. Enable **Developer mode** in the upper right.
-5. Click **Load unpacked** and select the extracted `dist` directory.
+5. Click **Load unpacked** and select the extracted folder containing `manifest.json`.
+6. Firefox 128+: open `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on**, and select the extracted `manifest.json`. Reload the add-on after restarting Firefox.
 
 ### Method 2: Build from Source
 
