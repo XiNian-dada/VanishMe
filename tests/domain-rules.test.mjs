@@ -409,3 +409,32 @@ test('options reports a failed save only once, without an IP success alert', asy
   assert.deepEqual(env.config(), before);
   assert.deepEqual(env.alerts, ['精度必须大于 0']);
 });
+
+for (const page of ['popup', 'options']) {
+  test(page + ' uses only the selected IP provider and rejects late results after a switch', async () => {
+    const env = setup();
+    const ui = env.load(resolve(root, 'src', page, page + '.ts'));
+    await ui.loadConfig();
+    const select = env.node('ipProvider');
+    assert.equal(select.value, 'ipwhois.app');
+    select.value = 'ipwho.is';
+    const requests = [];
+    const result = { success: true, ip: '203.0.113.8', country_code: 'JP', latitude: 35, longitude: 139,
+      timezone: { id: 'Asia/Tokyo', offset: 32400 }, country: 'Japan', city: 'Tokyo' };
+    env.setFetch(async url => { requests.push(url); return Response.json(result); });
+    const button = env.node('getFromIP');
+    const before = env.config();
+    const pending = button.events.click();
+    select.value = 'ipwhois.app';
+    await pending;
+    assert.deepEqual(env.config(), before);
+    select.value = 'ipwho.is';
+    await button.events.click();
+    assert.deepEqual(requests, ['https://ipwho.is/', 'https://ipwho.is/']);
+    assert.equal(env.config().ipProvider, 'ipwho.is');
+    assert.equal(env.config().timezone.offsetMinutes, -540);
+    assert.equal(env.config().language.language, 'ja-JP');
+    await ui.loadConfig();
+    assert.equal(select.value, 'ipwho.is');
+  });
+}

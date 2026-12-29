@@ -26,8 +26,13 @@ function formHarness() {
   const module = { exports: {} };
   const source = readFileSync(resolve(root, 'src/shared/config-form.ts'), 'utf8');
   vm.runInContext(`(function(require,module,exports){${transpile(source)}\n})`, context)((name) => {
-    if (name === './domain-matcher') return { normalizeDomainList: values => values };
-    if (name === './geo-ip') return { countryToLanguageConfig: () => ({ language: 'ja-JP', languages: ['ja-JP', 'ja'], acceptLanguage: 'ja-JP,ja;q=0.9' }), fetchGeoIPFromIpwhois: async () => ({ latitude: 35.6, longitude: 139.7, timezone: 'Asia/Tokyo', timezone_gmtOffset: 32400, country_code: 'JP', city: 'Tokyo', country: 'Japan' }) };
+
+    if (name === './geo-ip') {
+      const geo = { exports: {} };
+      const code = transpile(readFileSync(resolve(root, 'src/shared/geo-ip.ts'), 'utf8'));
+      vm.runInContext('(function(module,exports){' + code + '})', context)(geo, geo.exports);
+      return geo.exports;
+    }
     throw new Error(name);
   }, module, module.exports);
   return { api: module.exports, node, config };

@@ -5,7 +5,7 @@ import { DEFAULT_CONFIG } from '../shared/defaults';
 import type { PrivacyConfig, GeolocationHistory } from '../shared/types';
 
 import { matchDomain, normalizeDomain, isSiteEnabled, normalizeDomainList } from '../shared/domain-matcher';
-import { populateSharedConfig, readSharedConfig, applyGeoIPToForm } from '../shared/config-form';
+import { populateSharedConfig, readSharedConfig, applyGeoIPToForm, selectedIPProvider } from '../shared/config-form';
 import { ipLookupMessage } from '../shared/geo-ip';
 import { rotateFingerprintSeed } from '../shared/storage';
 
@@ -413,8 +413,8 @@ async function handleProxyMessage(type: 'vm-detect-proxy' | 'vm-test-proxy') {
   detect.disabled = true; hint.textContent = '正在检测本机代理并同步出口环境…';
   try {
     const message = type === 'vm-detect-proxy'
-      ? { type, preferredHost: (document.getElementById('proxyHost') as HTMLInputElement).value, preferredPort: Number((document.getElementById('proxyPort') as HTMLInputElement).value), preferredProtocol: (document.getElementById('proxyProtocol') as HTMLSelectElement).value, scope: (document.getElementById('proxyScope') as HTMLSelectElement).value }
-      : { type, protocol: (document.getElementById('proxyProtocol') as HTMLSelectElement).value, host: (document.getElementById('proxyHost') as HTMLInputElement).value, port: Number((document.getElementById('proxyPort') as HTMLInputElement).value), syncGeo: true };
+      ? { type, ipProvider: selectedIPProvider(), preferredHost: (document.getElementById('proxyHost') as HTMLInputElement).value, preferredPort: Number((document.getElementById('proxyPort') as HTMLInputElement).value), preferredProtocol: (document.getElementById('proxyProtocol') as HTMLSelectElement).value, scope: (document.getElementById('proxyScope') as HTMLSelectElement).value }
+      : { type, ipProvider: selectedIPProvider(), protocol: (document.getElementById('proxyProtocol') as HTMLSelectElement).value, host: (document.getElementById('proxyHost') as HTMLInputElement).value, port: Number((document.getElementById('proxyPort') as HTMLInputElement).value), syncGeo: true };
     const result = await chrome.runtime?.sendMessage?.(message);
     if (!result?.success) throw new Error(result?.error || '未能连接本机代理');
     await loadConfig();
@@ -429,7 +429,7 @@ document.getElementById('detectProxyBtn')?.addEventListener('click', () => void 
 document.getElementById('testProxyBtn')?.addEventListener('click', () => void handleProxyMessage('vm-test-proxy'));
 document.getElementById('rotateSeedBtn')?.addEventListener('click', async () => { await rotateFingerprintSeed(); currentConfig = await getConfig(); savedConfig.fingerprint = structuredClone(currentConfig.fingerprint); populateSharedConfig(currentConfig); showAutoSaveToast(); const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); if (tab?.id && /^https?:/.test(tab.url || '')) await chrome.tabs.reload(tab.id); });
 
-for (const id of ['proxyEnabled', 'proxyScope', 'proxyProtocol', 'fingerprintEnabled', 'fpCanvasNoise', 'fpWebglNoise', 'fpAudioNoise', 'fpHardwareSpoof']) {
+for (const id of ['ipProvider', 'proxyEnabled', 'proxyScope', 'proxyProtocol', 'fingerprintEnabled', 'fpCanvasNoise', 'fpWebglNoise', 'fpAudioNoise', 'fpHardwareSpoof']) {
   document.getElementById(id)?.addEventListener('change', () => saveChanges());
 }
 for (const id of ['proxyHost', 'proxyPort']) {

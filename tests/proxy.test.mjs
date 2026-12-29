@@ -144,3 +144,16 @@ test('service worker routes detect and test messages asynchronously', async () =
   assert.deepEqual(await send({ type: 'vm-detect-proxy', preferredPort: 7890 }), { success: true, args: { type: 'vm-detect-proxy', preferredPort: 7890 } });
   assert.deepEqual(await send({ type: 'vm-test-proxy', port: 7890 }), { success: true, args: { type: 'vm-test-proxy', port: 7890 } });
 });
+
+test('a rate-limited proxy check stops immediately and restores the existing route', async () => {
+  const env = setup({ overrides: { ipProvider: 'ipwho.is', proxy: { enabled: true, port: 8080, scope: 'global' } },
+    fetchImpl: async () => new Response('', { status: 429, headers: { 'Retry-After': '120' } }) });
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  const before = env.stored;
+  const result = await proxy.detectAndSyncLocalProxy();
+  assert.equal(result.success, false);
+  assert.match(result.error, /限流.*120 秒/);
+  assert.deepEqual(env.requests, ['https://ipwho.is/']);
+  assert.deepEqual(env.stored, before);
+  assert.equal(env.settingsValue.value.rules.singleProxy.port, 8080);
+});

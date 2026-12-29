@@ -3,7 +3,7 @@ import { normalizeDomainList } from '../shared/domain-matcher';
 import { getConfig, setConfig, resetConfig, applyProfile, saveConfigChanges } from '../shared/storage';
 import { DEFAULT_CONFIG, DEFAULT_PROFILES } from '../shared/defaults';
 import type { PrivacyConfig, Profile } from '../shared/types';
-import { populateSharedConfig, readSharedConfig, applyGeoIPToForm } from '../shared/config-form';
+import { populateSharedConfig, readSharedConfig, applyGeoIPToForm, selectedIPProvider } from '../shared/config-form';
 import { ipLookupMessage } from '../shared/geo-ip';
 import { rotateFingerprintSeed } from '../shared/storage';
 
@@ -520,8 +520,8 @@ async function handleProxyMessage(type: 'vm-detect-proxy' | 'vm-test-proxy') {
     const port = Number((document.getElementById('proxyPort') as HTMLInputElement).value);
     const protocol = (document.getElementById('proxyProtocol') as HTMLSelectElement).value;
     const result = await chrome.runtime?.sendMessage?.(type === 'vm-detect-proxy'
-      ? { type, preferredHost: host, preferredPort: port, preferredProtocol: protocol, scope: (document.getElementById('proxyScope') as HTMLSelectElement).value }
-      : { type, host, port, protocol, syncGeo: true });
+      ? { type, ipProvider: selectedIPProvider(), preferredHost: host, preferredPort: port, preferredProtocol: protocol, scope: (document.getElementById('proxyScope') as HTMLSelectElement).value }
+      : { type, ipProvider: selectedIPProvider(), host, port, protocol, syncGeo: true });
     if (!result?.success) throw new Error(result?.error || '未能连接本机代理');
     await loadConfig();
     hint.textContent = result.proxy ? `已连接 ${result.proxy.protocol.toUpperCase()} ${result.proxy.host}:${result.proxy.port}${result.ip ? ` · 出口 ${result.ip} (${result.countryCode || ''} / ${result.timezone || ''})` : ''}` : `代理连通 · 出口 ${result.ip || ''} (${result.countryCode || ''} / ${result.timezone || ''})`;

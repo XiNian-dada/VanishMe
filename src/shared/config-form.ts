@@ -1,12 +1,12 @@
 import type { PrivacyConfig } from './types';
-import { normalizeDomainList } from './domain-matcher';
-import { countryToLanguageConfig, fetchGeoIPFromIpwhois } from './geo-ip';
+import { countryToLanguageConfig, fetchGeoIP, normalizeIPProvider } from './geo-ip';
 
 const element = (id: string): HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null =>
   document.getElementById(id) as HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null;
 
 export function populateSharedConfig(config: PrivacyConfig): void {
   const values: Record<string, string | boolean> = {
+    ipProvider: normalizeIPProvider(config.ipProvider),
     proxyEnabled: config.proxy.enabled, proxyScope: config.proxy.scope, proxyProtocol: config.proxy.protocol,
     proxyHost: config.proxy.host, proxyPort: String(config.proxy.port),
     fingerprintEnabled: config.fingerprint.enabled, fpCanvasNoise: config.fingerprint.canvasNoise,
@@ -26,6 +26,7 @@ export function populateSharedConfig(config: PrivacyConfig): void {
 
 export function readSharedConfig(config: PrivacyConfig): PrivacyConfig {
   const result = structuredClone(config);
+  result.ipProvider = selectedIPProvider();
   const value = (id: string, fallback: string) => element(id)?.value ?? fallback;
   const checked = (id: string, fallback: boolean) => (element(id) as HTMLInputElement | null)?.checked ?? fallback;
   const portValue = value('proxyPort', String(config.proxy.port));
@@ -47,8 +48,14 @@ export function readSharedConfig(config: PrivacyConfig): PrivacyConfig {
   return result;
 }
 
+export function selectedIPProvider() {
+  return normalizeIPProvider(element('ipProvider')?.value);
+}
+
 export async function applyGeoIPToForm(): Promise<{ city: string; country: string }> {
-  const data = await fetchGeoIPFromIpwhois(new AbortController());
+  const provider = selectedIPProvider();
+  const data = await fetchGeoIP(provider, new AbortController());
+  if (provider !== selectedIPProvider()) throw new Error('IP provider changed during lookup');
   const put = (id: string, value: string) => { const node = element(id); if (node) node.value = value; };
   const check = (id: string) => { const node = element(id) as HTMLInputElement | null; if (node) node.checked = true; };
   put('latitude', String(data.latitude)); put('longitude', String(data.longitude)); check('geolocationEnabled');

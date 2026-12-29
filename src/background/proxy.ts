@@ -1,7 +1,7 @@
-import type { PrivacyConfig, ProxyConfig, ProxyProtocol, ProxyRouteScope } from '../shared/types';
+import type { IPProvider, PrivacyConfig, ProxyConfig, ProxyProtocol, ProxyRouteScope } from '../shared/types';
 import { domainPatternSource, normalizeDomain, normalizeDomainList, SECURITY_CHALLENGE_DOMAINS } from '../shared/domain-matcher';
 import { getConfig, setConfig } from '../shared/storage';
-import { applyGeoIPToConfig, fetchJsonWithTimeout, isValidGeoIPData } from '../shared/geo-ip';
+import { applyGeoIPToConfig, fetchGeoIP, IPRateLimitError, normalizeIPProvider, type GeoIPData } from '../shared/geo-ip';
 
 export const COMMON_LOCAL_PROXIES: ReadonlyArray<{ port: number; protocols: ProxyProtocol[]; label: string }> = [
   { port: 7890, protocols: ['http', 'socks5'], label: 'Clash / Mihomo' },
@@ -190,9 +190,8 @@ export async function applyProxyConfig(config: PrivacyConfig): Promise<{ applied
 }
 
 type Candidate = { protocol: ProxyProtocol; host: string; port: number };
-type GeoIPData = { success: true; ip: string; latitude: number; longitude: number; timezone: string; timezone_gmtOffset: number; country_code: string; city?: string; country?: string };
 
-export async function probeGeoIPThroughCandidate(candidate: Candidate, timeoutMs = 2500): Promise<GeoIPData> {
+export async function probeGeoIPThroughCandidate(candidate: Candidate, timeoutMs = 2500, provider: IPProvider = 'ipwhois.app'): Promise<GeoIPData> {
   if (!isValidProxyPort(candidate.port)) throw new Error('Invalid proxy port');
   const token = formatPacProxyToken(candidate.protocol, candidate.host, candidate.port);
   const hosts = JSON.stringify(IP_PROBE_HOSTS);
@@ -202,24 +201,8 @@ export async function probeGeoIPThroughCandidate(candidate: Candidate, timeoutMs
     activeFirefoxProbe = candidate;
     syncFirefoxListener();
   } else await invokeSetting(chrome.proxy.settings.set, { scope: 'regular', value: { mode: 'pac_script', pacScript: { data: pac, mandatory: false } } });
-  const controller = new AbortController();
   try {
-    const data = await fetchJsonWithTimeout('https://ipwhois.app/json/', controller, timeoutMs);
-    if (!isValidGeoIPData(data)) throw new Error('IP lookup returned invalid location data');
-    return data;
-  } catch (firstError) {
-    const controllerFallback = new AbortController();
-    try {
-      const d = await fetchJsonWithTimeout('https://ipwho.is/', controllerFallback, timeoutMs);
-      const normalized: GeoIPData = { success: true, ip: d?.ip, latitude: d?.latitude, longitude: d?.longitude,
-        timezone: d?.timezone?.id, timezone_gmtOffset: d?.timezone?.offset, country_code: d?.country_code,
-        city: d?.city, country: d?.country };
-      if (d?.success !== true) throw new Error('IP lookup returned invalid location data');
-      if (!isValidGeoIPData(normalized)) throw new Error('IP lookup returned invalid location data');
-      return normalized;
-    } catch {
-      throw firstError;
-    }
+    return await fetchGeoIP(provider, new AbortController(), timeoutMs);
   } finally {
     if (firefox) {
       activeFirefoxProbe = null;
@@ -244,18 +227,17 @@ async function ensureControllable(): Promise<void> {
   if (!control.controllable) throw new Error(controlError);
 }
 
-export async function testConfiguredProxy(options: { protocol: ProxyProtocol; host: string; port: number; syncGeo?: boolean; timeoutMs?: number }) {
+export async function testConfiguredProxy(options: { ipProvider?: IPProvider; protocol: ProxyProtocol; host: string; port: number; syncGeo?: boolean; timeoutMs?: number }) {
   return withProxyLock(async () => {
-    let success = false;
     try {
       await ensureControllable();
-      const geoData = await probeGeoIPThroughCandidate(options, options.timeoutMs);
+      const provider = normalizeIPProvider(options.ipProvider ?? (await getConfig()).ipProvider);
+      const geoData = await probeGeoIPThroughCandidate(options, options.timeoutMs, provider);
       if (options.syncGeo) {
         const latest = await getConfig();
         const updated = applyGeoIPToConfig(latest, geoData);
         await setConfig(updated);
       }
-      success = true;
       return { success: true, ip: geoData.ip, countryCode: geoData.country_code, country: geoData.country || geoData.country_code, city: geoData.city || '', timezone: geoData.timezone, latitude: geoData.latitude, longitude: geoData.longitude };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) };
@@ -265,11 +247,12 @@ export async function testConfiguredProxy(options: { protocol: ProxyProtocol; ho
   });
 }
 
-export async function detectAndSyncLocalProxy(options: { preferredHost?: string; preferredPort?: number; preferredProtocol?: ProxyProtocol; scope?: ProxyRouteScope; timeoutMs?: number } = {}) {
+export async function detectAndSyncLocalProxy(options: { ipProvider?: IPProvider; preferredHost?: string; preferredPort?: number; preferredProtocol?: ProxyProtocol; scope?: ProxyRouteScope; timeoutMs?: number } = {}) {
   return withProxyLock(async () => {
     let succeeded = false;
     try {
       await ensureControllable();
+      const provider = normalizeIPProvider(options.ipProvider ?? (await getConfig()).ipProvider);
       const host = normalizeProxyHost(options.preferredHost || '127.0.0.1');
       const candidates: Candidate[] = [];
       const add = (protocol: ProxyProtocol, candidateHost: string, port: number) => {
@@ -285,7 +268,7 @@ export async function detectAndSyncLocalProxy(options: { preferredHost?: string;
       let lastError: unknown;
       for (const candidate of candidates) {
         try {
-          const geoData = await probeGeoIPThroughCandidate(candidate, options.timeoutMs);
+          const geoData = await probeGeoIPThroughCandidate(candidate, options.timeoutMs, provider);
           const latest = await getConfig();
           let updated: PrivacyConfig = applyGeoIPToConfig(latest, geoData);
           updated = {
@@ -301,7 +284,10 @@ export async function detectAndSyncLocalProxy(options: { preferredHost?: string;
           succeeded = true;
           return { success: true, proxy: updated.proxy, ip: geoData.ip, countryCode: geoData.country_code, country: geoData.country || geoData.country_code,
             city: geoData.city || '', timezone: geoData.timezone, latitude: geoData.latitude, longitude: geoData.longitude };
-        } catch (error) { lastError = error; }
+        } catch (error) {
+          if (error instanceof IPRateLimitError) throw error;
+          lastError = error;
+        }
       }
       return { success: false, error: lastError instanceof Error ? lastError.message : 'No working local proxy found' };
     } catch (error) {

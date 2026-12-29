@@ -94,7 +94,10 @@ export interface InjectedFingerprintConfig extends Omit<FingerprintConfig, 'seed
 }
 export type InjectedGeolocationConfig = Omit<GeolocationConfig, 'history'>;
 
+export type IPProvider = 'ipwhois.app' | 'ipwho.is';
+
 export interface PrivacyConfig {
+  ipProvider: IPProvider;
   proxy: ProxyConfig;
   fingerprint: FingerprintConfig;
   globalEnabled: boolean;

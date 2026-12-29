@@ -122,6 +122,7 @@ export const DEFAULT_CONFIG: PrivacyConfig = {
   fingerprint: { enabled: true, seed: 'vm-seed-default-v1', canvasNoise: true, webglNoise: true, audioNoise: true, hardwareSpoof: true },
   globalEnabled: true,
   autoIPSync: false,
+  ipProvider: 'ipwhois.app',
   debugMode: false, // 默认关闭调试日志
   matchMode: 'whitelist', // 默认使用白名单模式
   domainList: [

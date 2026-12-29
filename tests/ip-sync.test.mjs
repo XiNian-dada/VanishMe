@@ -434,3 +434,58 @@ test('503 at the retry deadline retains regular checks and a successful region u
   await h.fireAlarm();
   assert.equal(h.alarms.get(alarmName).when, h.now() + 10 * minute);
 });
+
+const alternate = { ...location, timezone: { id: 'Asia/Tokyo', offset: 32400 } };
+
+test('each provider has an independent deadline, even after switching away and back', async () => {
+  const h = setup({ autoIPSync: true });
+  const first = h.now();
+  h.setFetch(url => limited(url === 'https://ipwho.is/' ? '1800' : '3600'));
+  await h.checkExitIP();
+  await h.update({ ipProvider: 'ipwho.is' });
+  assert.deepEqual(h.requests.map(r => r.url), ['https://ipwhois.app/json/?objects=ip', 'https://ipwho.is/']);
+  assert.equal(h.alarms.get(alarmName).when, first + 30 * minute);
+  await h.update({ ipProvider: 'ipwhois.app' });
+  assert.equal(h.alarms.get(alarmName).when, first + 60 * minute);
+  await h.update({ ipProvider: 'ipwho.is' });
+  assert.equal(h.requests.length, 2);
+  h.advance(30 * minute);
+  h.setFetch(() => response(alternate));
+  await h.fireAlarm();
+  assert.equal(h.requests.length, 3);
+  assert.equal(h.data.bpg_config.timezone.offsetMinutes, -540);
+  assert.equal(h.data[lastIPKey], exitIP);
+  await h.update({ ipProvider: 'ipwhois.app' });
+  assert.equal(h.requests.length, 3);
+  assert.equal(h.alarms.get(alarmName).when, first + 60 * minute);
+});
+
+test('switching providers cancels stale responses and restores normal polling', async () => {
+  const h = setup({ autoIPSync: true });
+  const old = deferred();
+  h.setFetch(url => url === 'https://ipwho.is/' ? response(alternate) : old.promise);
+  const checking = h.checkExitIP();
+  await drain();
+  await h.update({ ipProvider: 'ipwho.is' });
+  old.resolve(limited('9000'));
+  await checking;
+  assert.equal(h.requests[0].signal.aborted, true);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.data[lastIPKey], exitIP);
+  assert.equal(h.alarms.get(alarmName).periodInMinutes, 5);
+  assert.equal(h.alarms.get(alarmName).when, undefined);
+  const count = h.writes.length;
+  await h.fireAlarm();
+  assert.equal(h.writes.length, count);
+});
+
+test('invalid alternate responses preserve settings and never contact another service', async () => {
+  const h = setup({ autoIPSync: true, ipProvider: 'ipwho.is' }, '203.0.113.7');
+  const before = clone(h.data);
+  for (const bad of [{ ip: '' }, { success: false }, { timezone: null }, { timezone: { id: 'Asia/Tokyo', offset: 999999 } }]) {
+    h.setFetch(() => response({ ...alternate, ...bad }));
+    await h.checkExitIP();
+    assert.deepEqual(h.data, before);
+  }
+  assert.deepEqual(h.requests.map(r => r.url), Array(4).fill('https://ipwho.is/'));
+});

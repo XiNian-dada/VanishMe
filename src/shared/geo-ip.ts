@@ -1,4 +1,4 @@
-import type { PrivacyConfig } from './types';
+import type { IPProvider, PrivacyConfig } from './types';
 
 export const COUNTRY_LANGUAGE_MAP: Record<string, string> = {
   US: 'en-US', GB: 'en-GB', CA: 'en-CA', AU: 'en-AU', SG: 'en-SG',
@@ -55,12 +55,22 @@ export async function fetchJsonWithTimeout(url: string, controller: AbortControl
   }
 }
 
-export function isValidGeoIPData(data: any, expectedIp?: string): boolean {
-  if (!data || data.success !== true || (expectedIp !== undefined && data.ip !== expectedIp) ||
+export type GeoIPData = {
+  success: true; ip: string; latitude: number; longitude: number;
+  timezone: string; timezone_gmtOffset: number; country_code: string; city?: string; country?: string;
+};
+
+export function normalizeIPProvider(value: unknown): IPProvider {
+  return value === 'ipwho.is' ? 'ipwho.is' : 'ipwhois.app';
+}
+
+export function isValidGeoIPData(data: any, expectedIp?: string): data is GeoIPData {
+  if (!data || data.success !== true || typeof data.ip !== 'string' || !data.ip.trim() || (expectedIp !== undefined && data.ip !== expectedIp) ||
       typeof data.latitude !== 'number' || !Number.isFinite(data.latitude) || data.latitude < -90 || data.latitude > 90 ||
       typeof data.longitude !== 'number' || !Number.isFinite(data.longitude) || data.longitude < -180 || data.longitude > 180 ||
       typeof data.timezone !== 'string' || !data.timezone ||
       typeof data.timezone_gmtOffset !== 'number' || !Number.isFinite(data.timezone_gmtOffset) ||
+      data.timezone_gmtOffset < -12 * 3600 || data.timezone_gmtOffset > 14 * 3600 ||
       typeof data.country_code !== 'string' || !data.country_code) return false;
   try {
     new Intl.DateTimeFormat('en', { timeZone: data.timezone });
@@ -70,9 +80,14 @@ export function isValidGeoIPData(data: any, expectedIp?: string): boolean {
   }
 }
 
-export async function fetchGeoIPFromIpwhois(controller: AbortController, timeoutMs = 15000) {
-  const data = await fetchJsonWithTimeout('https://ipwhois.app/json/', controller, timeoutMs);
-  if (!isValidGeoIPData(data)) throw new Error('IP lookup returned invalid location data');
+export const IPWHOIS_URL = 'https://ipwhois.app/json/';
+
+export async function fetchGeoIP(provider: IPProvider, controller: AbortController, timeoutMs = 15000, expectedIp?: string): Promise<GeoIPData> {
+  const alternate = provider === 'ipwho.is';
+  const url = alternate ? 'https://ipwho.is/' : IPWHOIS_URL + encodeURIComponent(expectedIp ?? '');
+  const raw = await fetchJsonWithTimeout(url, controller, timeoutMs);
+  const data = alternate ? { ...raw, timezone: raw?.timezone?.id, timezone_gmtOffset: raw?.timezone?.offset } : raw;
+  if (!isValidGeoIPData(data, expectedIp)) throw new Error('IP lookup returned invalid location data');
   return data;
 }
 
