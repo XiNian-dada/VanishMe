@@ -149,9 +149,9 @@ function invokeSetting(method: Function, details: object): Promise<any> {
       else resolve(value);
     };
     try {
+      // Chrome native methods may have length 0 and still deliver lastError asynchronously.
       const result = method.call(chrome.proxy.settings, details, done);
       if (result && typeof result.then === 'function') result.then(done, reject);
-      else if (method.length < 2) done();
     } catch (error) { reject(error); }
   });
 }
@@ -231,10 +231,12 @@ export async function testConfiguredProxy(options: { ipProvider?: IPProvider; pr
   return withProxyLock(async () => {
     try {
       await ensureControllable();
-      const provider = normalizeIPProvider(options.ipProvider ?? (await getConfig()).ipProvider);
+      const initialProvider = normalizeIPProvider((await getConfig()).ipProvider);
+      const provider = normalizeIPProvider(options.ipProvider ?? initialProvider);
       const geoData = await probeGeoIPThroughCandidate(options, options.timeoutMs, provider);
       if (options.syncGeo) {
         const latest = await getConfig();
+        if (normalizeIPProvider(latest.ipProvider) !== initialProvider) throw new Error('IP 查询服务已切换，请重新检测');
         const updated = applyGeoIPToConfig(latest, geoData);
         await setConfig(updated);
       }
@@ -252,7 +254,8 @@ export async function detectAndSyncLocalProxy(options: { ipProvider?: IPProvider
     let succeeded = false;
     try {
       await ensureControllable();
-      const provider = normalizeIPProvider(options.ipProvider ?? (await getConfig()).ipProvider);
+      const initialProvider = normalizeIPProvider((await getConfig()).ipProvider);
+      const provider = normalizeIPProvider(options.ipProvider ?? initialProvider);
       const host = normalizeProxyHost(options.preferredHost || '127.0.0.1');
       const candidates: Candidate[] = [];
       const add = (protocol: ProxyProtocol, candidateHost: string, port: number) => {
@@ -267,27 +270,32 @@ export async function detectAndSyncLocalProxy(options: { ipProvider?: IPProvider
       for (const item of COMMON_LOCAL_PROXIES) for (const protocol of item.protocols) add(protocol, host, item.port);
       let lastError: unknown;
       for (const candidate of candidates) {
+        let geoData: GeoIPData;
         try {
-          const geoData = await probeGeoIPThroughCandidate(candidate, options.timeoutMs, provider);
-          const latest = await getConfig();
-          let updated: PrivacyConfig = applyGeoIPToConfig(latest, geoData);
-          updated = {
-            ...updated, globalEnabled: true,
-            geolocation: { ...updated.geolocation, enabled: true },
-            timezone: { ...updated.timezone, enabled: true },
-            language: { ...updated.language, enabled: true },
-            proxy: { enabled: true, protocol: candidate.protocol, host: normalizeProxyHost(candidate.host), port: candidate.port,
-              scope: options.scope ?? latest.proxy.scope }
-          };
-          await setConfig(updated);
-          await applyProxyConfigUnlocked(updated);
-          succeeded = true;
-          return { success: true, proxy: updated.proxy, ip: geoData.ip, countryCode: geoData.country_code, country: geoData.country || geoData.country_code,
-            city: geoData.city || '', timezone: geoData.timezone, latitude: geoData.latitude, longitude: geoData.longitude };
+          geoData = await probeGeoIPThroughCandidate(candidate, options.timeoutMs, provider);
         } catch (error) {
           if (error instanceof IPRateLimitError) throw error;
           lastError = error;
+          continue;
         }
+        // A successful probe ends detection. Configuration failures are not port failures.
+        const latest = await getConfig();
+        if (normalizeIPProvider(latest.ipProvider) !== initialProvider) throw new Error('IP 查询服务已切换，请重新检测');
+        const region = applyGeoIPToConfig(latest, geoData);
+        const updated: PrivacyConfig = {
+          ...region, globalEnabled: true,
+          geolocation: { ...region.geolocation, enabled: true },
+          timezone: { ...region.timezone, enabled: true },
+          language: { ...region.language, enabled: true },
+          proxy: { enabled: true, protocol: candidate.protocol, host: normalizeProxyHost(candidate.host), port: candidate.port,
+            scope: options.scope ?? latest.proxy.scope }
+        };
+        const applied = await applyProxyConfigUnlocked(updated);
+        if (!applied.applied) throw new Error(controlError);
+        await setConfig(updated);
+        succeeded = true;
+        return { success: true, proxy: updated.proxy, ip: geoData.ip, countryCode: geoData.country_code, country: geoData.country || geoData.country_code,
+          city: geoData.city || '', timezone: geoData.timezone, latitude: geoData.latitude, longitude: geoData.longitude };
       }
       return { success: false, error: lastError instanceof Error ? lastError.message : 'No working local proxy found' };
     } catch (error) {

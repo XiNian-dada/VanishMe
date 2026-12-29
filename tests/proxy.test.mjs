@@ -33,7 +33,7 @@ function setup({ overrides = {}, fetchImpl, control = 'controlled_by_this_extens
     declarativeNetRequest: { getDynamicRules: async () => [], updateDynamicRules: async () => {}, RuleActionType: {}, ResourceType: {}, HeaderOperation: {} }
   };
   const requests = [];
-  const context = vm.createContext({ chrome, AbortController, Intl, URL, console, structuredClone,
+  const context = vm.createContext({ chrome, Error, AbortController, Intl, URL, console, structuredClone,
     fetch: async (url, options) => { requests.push(url); return fetchImpl ? fetchImpl(url, options, settingsValue) : { ok: true, json: async () => clone(location) }; },
     setTimeout, clearTimeout, setInterval, clearInterval, crypto: globalThis.crypto });
   const modules = new Map();
@@ -156,4 +156,79 @@ test('a rate-limited proxy check stops immediately and restores the existing rou
   assert.deepEqual(env.requests, ['https://ipwho.is/']);
   assert.deepEqual(env.stored, before);
   assert.equal(env.settingsValue.value.rules.singleProxy.port, 8080);
+});
+
+test('Chrome settings callbacks with zero declared arguments still wait for the control check', async () => {
+  const env = setup();
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  env.chrome.proxy.settings.get = (...args) => {
+    setImmediate(() => args[1]({ levelOfControl: 'controlled_by_other_extensions' }));
+  };
+  const result = await proxy.testConfiguredProxy({ protocol: 'http', host: 'localhost', port: 8080 });
+  assert.equal(result.success, false);
+  assert.match(result.error, /其他扩展/);
+  assert.equal(env.settingsCalls.length, 0);
+  assert.equal(env.requests.length, 0);
+});
+
+test('a delayed Chrome settings error blocks the IP request and cannot report success', async () => {
+  const env = setup();
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  env.chrome.proxy.settings.set = (...args) => {
+    setImmediate(() => {
+      env.chrome.runtime.lastError = { message: 'PAC rejected' };
+      args[1]();
+      delete env.chrome.runtime.lastError;
+    });
+  };
+  const before = env.stored;
+  const result = await proxy.testConfiguredProxy({ protocol: 'http', host: 'localhost', port: 8080, syncGeo: true });
+  assert.equal(result.success, false);
+  assert.equal(result.error, 'PAC rejected');
+  assert.equal(env.requests.length, 0);
+  assert.deepEqual(env.stored, before);
+});
+
+test('failed application of the final route leaves the saved proxy and region unchanged', async () => {
+  const env = setup();
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  const before = env.stored;
+  const original = env.chrome.proxy.settings.set;
+  env.chrome.proxy.settings.set = async details => {
+    if (details.value.mode === 'fixed_servers') throw new Error('route rejected');
+    return original(details);
+  };
+  const result = await proxy.detectAndSyncLocalProxy({ scope: 'global' });
+  assert.equal(result.success, false);
+  assert.equal(result.error, 'route rejected');
+  assert.equal(env.requests.length, 1);
+  assert.deepEqual(env.stored, before);
+  assert.equal(env.settingsValue, undefined);
+});
+
+test('a storage failure restores the previous proxy without trying another port', async () => {
+  const env = setup({ overrides: { proxy: { enabled: true, port: 8181, scope: 'global' } } });
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  env.chrome.storage.local.set = async () => { throw new Error('storage full'); };
+  const before = env.stored;
+  const result = await proxy.detectAndSyncLocalProxy();
+  assert.equal(result.success, false);
+  assert.equal(result.error, 'storage full');
+  assert.equal(env.requests.length, 1);
+  assert.deepEqual(env.stored, before);
+  assert.equal(env.settingsValue.value.rules.singleProxy.port, 8181);
+});
+
+test('switching provider during proxy detection rejects the old result', async () => {
+  const env = setup({ fetchImpl: async () => {
+    await env.chrome.storage.local.set({ bpg_config: { ...env.stored, ipProvider: 'ipwho.is' } });
+    return Response.json(location);
+  } });
+  const proxy = env.load(resolve(root, 'src/background/proxy.ts'));
+  const before = env.stored;
+  const result = await proxy.detectAndSyncLocalProxy();
+  assert.equal(result.success, false);
+  assert.match(result.error, /已切换/);
+  assert.deepEqual(env.stored, { ...before, ipProvider: 'ipwho.is' });
+  assert.equal(env.requests.length, 1);
 });
